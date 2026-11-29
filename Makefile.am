@@ -2,10 +2,19 @@ ACLOCAL_AMFLAGS = -I m4
 
 lib_LTLIBRARIES = libstb-hal.la
 libstb_hal_la_SOURCES =
+
+# On a coolstream the hardware is libcoolstream, which the frontend links
+# itself; libstb-hal brings only what libcoolstream lacks.
+if BOXTYPE_COOLSTREAM
+SUBDIRS = libcoolstream
+libstb_hal_la_LIBADD = \
+	libcoolstream/libcoolstream-hal.la
+else
 SUBDIRS = common tools
 
 libstb_hal_la_LIBADD = \
 	common/libcommon.la
+endif
 
 #bin_PROGRAMS = libstb-hal-test
 #libstb_hal_test_SOURCES = libtest.cpp

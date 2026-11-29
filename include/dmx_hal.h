@@ -19,6 +19,16 @@
 #define __DMX_HAL_H__
 
 #include <config.h>
+
+/* the coolstream's demux is libcoolstream's own */
+#if HAVE_CST_HARDWARE
+#if BOXMODEL_CST_HD1
+#include "../libcoolstream/hd1/dmx_cs.h"
+#else
+#include "../libcoolstream/hd2/dmx_cs.h"
+#endif
+#else
+
 #include <cstdlib>
 #include <vector>
 #include <inttypes.h>
@@ -122,4 +132,5 @@ class cDemux
 		void *pdata;
 };
 
+#endif // HAVE_CST_HARDWARE
 #endif // __DMX_HAL_H__

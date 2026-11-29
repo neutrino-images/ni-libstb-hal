@@ -88,9 +88,9 @@ AC_SYS_LARGEFILE
 
 AC_DEFUN([TUXBOX_BOXTYPE], [
 AC_ARG_WITH(boxtype,
-	AS_HELP_STRING([--with-boxtype], [valid values: generic, armbox, mipsbox]),
+	AS_HELP_STRING([--with-boxtype], [valid values: generic, armbox, mipsbox, coolstream]),
 	[case "${withval}" in
-		generic|armbox|mipsbox)
+		generic|armbox|mipsbox|coolstream)
 			BOXTYPE="$withval"
 		;;
 		*)
@@ -102,7 +102,8 @@ AC_ARG_WITH(boxtype,
 AC_ARG_WITH(boxmodel,
 	AS_HELP_STRING([--with-boxmodel], [valid for generic: generic, raspi])
 AS_HELP_STRING([], [valid for armbox: hd60, hd61, multibox, multiboxse, hd51, bre2ze4k, h7, e4hdultra, protek4k, osmini4k, osmio4k, osmio4kplus, vusolo4k, vuduo4k, vuduo4kse, vuultimo4k, vuuno4k, vuuno4kse, vuzero4k])
-AS_HELP_STRING([], [valid for mipsbox: vuduo, vuduo2, osnino, osninoplus, osninopro]),
+AS_HELP_STRING([], [valid for mipsbox: vuduo, vuduo2, osnino, osninoplus, osninopro])
+AS_HELP_STRING([], [valid for coolstream: hd1, hd2]),
 	[case "${withval}" in
 		generic|raspi)
 			if test "$BOXTYPE" = "generic"; then
@@ -125,11 +126,23 @@ AS_HELP_STRING([], [valid for mipsbox: vuduo, vuduo2, osnino, osninoplus, osnino
 				AC_MSG_ERROR([unknown model $withval for boxtype $BOXTYPE])
 			fi
 		;;
+		hd1|hd2)
+			if test "$BOXTYPE" = "coolstream"; then
+				BOXMODEL="$withval"
+			else
+				AC_MSG_ERROR([unknown model $withval for boxtype $BOXTYPE])
+			fi
+		;;
 		*)
 			AC_MSG_ERROR([unsupported value $withval for --with-boxmodel])
 		;;
 	esac],
 	[BOXMODEL="generic"])
+
+# The two series have different headers, there is no model to fall back on.
+if test "$BOXTYPE" = "coolstream" -a "$BOXMODEL" != "hd1" -a "$BOXMODEL" != "hd2"; then
+	AC_MSG_ERROR([boxtype coolstream needs --with-boxmodel=hd1 or hd2])
+fi
 
 AC_SUBST(BOXTYPE)
 AC_SUBST(BOXMODEL)
@@ -137,6 +150,7 @@ AC_SUBST(BOXMODEL)
 AM_CONDITIONAL(BOXTYPE_GENERIC, test "$BOXTYPE" = "generic")
 AM_CONDITIONAL(BOXTYPE_ARMBOX, test "$BOXTYPE" = "armbox")
 AM_CONDITIONAL(BOXTYPE_MIPSBOX, test "$BOXTYPE" = "mipsbox")
+AM_CONDITIONAL(BOXTYPE_COOLSTREAM, test "$BOXTYPE" = "coolstream")
 
 # generic
 AM_CONDITIONAL(BOXMODEL_GENERIC, test "$BOXMODEL" = "generic")
@@ -174,12 +188,18 @@ AM_CONDITIONAL(BOXMODEL_OSNINO, test "$BOXMODEL" = "osnino")
 AM_CONDITIONAL(BOXMODEL_OSNINOPLUS, test "$BOXMODEL" = "osninoplus")
 AM_CONDITIONAL(BOXMODEL_OSNINOPRO, test "$BOXMODEL" = "osninopro")
 
+# coolstream
+AM_CONDITIONAL(BOXMODEL_CST_HD1, test "$BOXMODEL" = "hd1")
+AM_CONDITIONAL(BOXMODEL_CST_HD2, test "$BOXMODEL" = "hd2")
+
 if test "$BOXTYPE" = "generic"; then
 	AC_DEFINE(HAVE_GENERIC_HARDWARE, 1, [building for a generic device like a standard PC])
 elif test "$BOXTYPE" = "armbox"; then
 	AC_DEFINE(HAVE_ARM_HARDWARE, 1, [building for an armbox])
 elif test "$BOXTYPE" = "mipsbox"; then
 	AC_DEFINE(HAVE_MIPS_HARDWARE, 1, [building for an mipsbox])
+elif test "$BOXTYPE" = "coolstream"; then
+	AC_DEFINE(HAVE_CST_HARDWARE, 1, [building for a coolstream])
 fi
 
 # generic
@@ -243,6 +263,12 @@ elif test "$BOXMODEL" = "osninoplus"; then
 	AC_DEFINE(BOXMODEL_OSNINOPLUS, 1, [osninoplus])
 elif test "$BOXMODEL" = "osninopro"; then
 	AC_DEFINE(BOXMODEL_OSNINOPRO, 1, [osninopro])
+
+# coolstream
+elif test "$BOXMODEL" = "hd1"; then
+	AC_DEFINE(BOXMODEL_CST_HD1, 1, [coolstream hd1])
+elif test "$BOXMODEL" = "hd2"; then
+	AC_DEFINE(BOXMODEL_CST_HD2, 1, [coolstream hd2])
 fi
 
 # all vuplus BOXMODELs

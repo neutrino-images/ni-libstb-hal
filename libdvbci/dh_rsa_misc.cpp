@@ -1,12 +1,13 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <openssl/dh.h>
+#include <openssl/bn.h>
+#include <openssl/evp.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
-#include <openssl/opensslv.h>
 
 #include "misc.h"
+#include "dh_rsa_misc.h"
 
 /* stolen from libtomcrypt */
 
@@ -147,51 +148,51 @@ LBL_ERR:
 
 /* DH */
 
+/* dest = a new private exponent for the group of dh_p, as DH_generate_key()
+ * of OpenSSL 3 makes it for a group without q: a random number of two bits
+ * less than dh_p, its top bit set, so that 2^l < (p-1)/2 */
 int dh_gen_exp(uint8_t *dest, int dest_len, uint8_t *dh_g, int dh_g_len, uint8_t *dh_p, int dh_p_len)
 {
-	DH *dh;
+	BIGNUM *p, *g, *priv_key;
 	int len;
+	int ret = -1;
 	unsigned int gap;
 
-	dh = DH_new();
+	p = BN_bin2bn(dh_p, dh_p_len, NULL);
+	g = BN_bin2bn(dh_g, dh_g_len, NULL);
+	priv_key = BN_new();
+	if (!p || !g || !priv_key)
+		goto out;
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	dh->p = BN_bin2bn(dh_p, dh_p_len, 0);
-	dh->g = BN_bin2bn(dh_g, dh_g_len, 0);
-	dh->flags |= DH_FLAG_NO_EXP_CONSTTIME;
-#else
-	BIGNUM *p = BN_bin2bn(dh_p, dh_p_len, 0);
-	BIGNUM *g = BN_bin2bn(dh_g, dh_g_len, 0);
-	DH_set0_pqg(dh, p, NULL, g);
-#endif
+	if (BN_num_bits(p) < 3 ||
+		!BN_priv_rand(priv_key, BN_num_bits(p) - 2, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ANY))
+	{
+		printf("BN_priv_rand failed\n");
+		goto out;
+	}
 
-	DH_generate_key(dh);
+	/* g = 2 is a quadratic non-residue when p % 8 == 3: bit 0 would not be
+	 * secret then, so OpenSSL clears it */
+	if (BN_is_word(g, 2) && !BN_is_bit_set(p, 2))
+		BN_clear_bit(priv_key, 0);
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	len = BN_num_bytes(dh->priv_key);
-#else
-	const BIGNUM *pub_key, *priv_key;
-	DH_get0_key(dh, &pub_key, &priv_key);
 	len = BN_num_bytes(priv_key);
-#endif
 	if (len > dest_len)
 	{
 		printf("len > dest_len\n");
-		return -1;
+		goto out;
 	}
 
 	gap = dest_len - len;
 	memset(dest, 0, gap);
-
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-	BN_bn2bin(dh->priv_key, &dest[gap]);
-#else
 	BN_bn2bin(priv_key, &dest[gap]);
-#endif
+	ret = 0;
+out:
+	BN_clear_free(priv_key);
+	BN_free(g);
+	BN_free(p);
 
-	DH_free(dh);
-
-	return 0;
+	return ret;
 }
 
 /* dest = base ^ exp % mod */
@@ -230,8 +231,12 @@ int dh_mod_exp(uint8_t *dest, int dest_len, uint8_t *base, int base_len, uint8_t
 	return 0;
 }
 
-int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, RSA *r)
+/* out = Signature_A, RSASSA-PSS with SHA1 over the device key; out holds 256 bytes */
+int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, EVP_PKEY *r)
 {
+	EVP_PKEY_CTX *pctx;
+	size_t outlen = 256;
+	int ret = -1;
 	unsigned char dest[302];
 	uint8_t hash[20];
 	unsigned char dbuf[256];
@@ -264,7 +269,18 @@ int dh_dhph_signature(uint8_t *out, uint8_t *nonce, uint8_t *dhph, RSA *r)
 		return -1;
 	}
 
-	RSA_private_encrypt(sizeof(dbuf), dbuf, out, r, RSA_NO_PADDING);
+	/* the raw RSA operation on what is PSS encoded already */
+	pctx = EVP_PKEY_CTX_new(r, NULL);
+	if (pctx &&
+		EVP_PKEY_sign_init(pctx) == 1 &&
+		EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_NO_PADDING) == 1 &&
+		EVP_PKEY_sign(pctx, out, &outlen, dbuf, sizeof(dbuf)) == 1 &&
+		outlen == sizeof(dbuf))
+		ret = 0;
+	else
+		printf("rsa sign failed\n");
 
-	return 0;
+	EVP_PKEY_CTX_free(pctx);
+
+	return ret;
 }

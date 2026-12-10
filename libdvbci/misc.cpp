@@ -16,7 +16,7 @@ int get_random(unsigned char *dest, int len)
 	const char *urnd = "/dev/urandom";
 
 	fd = open(urnd, O_RDONLY);
-	if (fd <= 0)
+	if (fd < 0)
 	{
 		printf("cannot open %s\n", urnd);
 		return -1;

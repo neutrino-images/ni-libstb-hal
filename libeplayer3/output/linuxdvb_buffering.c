@@ -409,6 +409,7 @@ ssize_t BufferingWriteV(int fd, const struct iovec *iov, int ic)
 	BufferingNode_t *nodePtr = NULL;
 	uint8_t *dataPtr = NULL;
 	uint32_t chunkSize = 0;
+	int queued = 0;
 	int i = 0;
 
 	buff_printf(60, "ENTER\n");
@@ -481,10 +482,16 @@ ssize_t BufferingWriteV(int fd, const struct iovec *iov, int ic)
 
 			/* signal that we added some data to queue */
 			pthread_cond_signal(&bufferingdDataAddedCond);
+			queued = 1;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&bufferingMtx);
+
+	/* playback stopped before the chunk found room in the queue */
+	if (!queued)
+		free(nodePtr);
+
 	buff_printf(60, "EXIT\n");
 	return chunkSize;
 }

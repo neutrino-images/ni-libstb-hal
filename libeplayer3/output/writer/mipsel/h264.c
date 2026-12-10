@@ -340,7 +340,6 @@ static int writeData(WriterAVCallData_t *call)
 	{
 		uint32_t i = 0;
 		uint8_t InsertPrivData = !sps_pps_in_stream;
-		uint32_t PacketLength = 0;
 		uint32_t FakeStartCode = (call->Version << 8) | PES_VERSION_FAKE_START_CODE;
 		iov[ic++].iov_base = PesHeader;
 
@@ -359,12 +358,10 @@ static int writeData(WriterAVCallData_t *call)
 			initialHeader = 0;
 			iov[ic].iov_base  = call->private_data;
 			iov[ic++].iov_len = call->private_size;
-			PacketLength     += call->private_size;
 		}
 
 		iov[ic].iov_base  = call->data;
 		iov[ic++].iov_len = call->len;
-		PacketLength     += call->len;
 
 		iov[0].iov_len = InsertPesHeader(PesHeader, -1, MPEG_VIDEO_PES_START_CODE, VideoPts, FakeStartCode);
 

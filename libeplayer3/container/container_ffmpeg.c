@@ -1317,6 +1317,10 @@ static void FFMPEGThread(Context_t *context)
 	int32_t out_sample_rate = 44100;
 	int32_t out_channels = 2;
 	uint64_t out_channel_layout = AV_CH_LAYOUT_STEREO;
+	/* once per stream: the first PCM packet before it is decoded, and a
+	   resampler that cannot be set up */
+	int32_t pcm_first_logged = 0;
+	int32_t swr_error_logged = 0;
 	uint32_t cAVIdx = 0;
 	void *stamp = 0;
 	HlsAdDebugState_t hls_ad_debug;
@@ -1835,9 +1839,22 @@ static void FFMPEGThread(Context_t *context)
 				{
 					AVCodecContext *c = audioTrack->avCodecCtx;
 
+					if (!pcm_first_logged)
+					{
+						pcm_first_logged = 1;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+						hal_info("[container_ffmpeg] first PCM packet (chlayout resampler): codec %s, %d channel(s), %d Hz, sample format %d\n",
+							avcodec_get_name(c->codec_id), c->ch_layout.nb_channels, c->sample_rate, (int)c->sample_fmt);
+#else
+						hal_info("[container_ffmpeg] first PCM packet: codec %s, %d channel(s), %d Hz, sample format %d\n",
+							avcodec_get_name(c->codec_id), c->channels, c->sample_rate, (int)c->sample_fmt);
+#endif
+					}
+
 					if (restart_audio_resampling)
 					{
 						restart_audio_resampling = 0;
+						swr_error_logged = 0;
 						if (swr)
 						{
 							swr_free(&swr);
@@ -1937,12 +1954,21 @@ static void FFMPEGThread(Context_t *context)
 							}
 
 							swr = swr_alloc();
+							if (!swr)
+							{
+								ffmpeg_err("swr_alloc failed\n");
+								break;
+							}
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
 							out_channels = c->ch_layout.nb_channels;
 
-							if (c->ch_layout.u.mask == 0)
+							/* a decoder may leave the order unspecified (e.g. G.711
+							   from RTSP), which has no mask to hand the resampler */
+							if (c->ch_layout.order != AV_CHANNEL_ORDER_NATIVE || c->ch_layout.u.mask == 0)
 							{
-								av_channel_layout_default(&c->ch_layout, c->ch_layout.nb_channels);
+								int32_t nb_channels = c->ch_layout.nb_channels;
+								av_channel_layout_uninit(&c->ch_layout);
+								av_channel_layout_default(&c->ch_layout, nb_channels);
 							}
 
 							out_channel_layout = c->ch_layout.u.mask;
@@ -1970,11 +1996,17 @@ static void FFMPEGThread(Context_t *context)
 								out_channels = 2;
 							}
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-							av_opt_set_int(swr, "in_channel_layout",    c->ch_layout.u.mask,  0);
+							/* FFmpeg 7 dropped the in_/out_channel_layout masks; the
+							   AVChannelLayout options exist since FFmpeg 5.1 */
+							AVChannelLayout out_ch_layout;
+							av_channel_layout_from_mask(&out_ch_layout, out_channel_layout);
+							av_opt_set_chlayout(swr, "in_chlayout",     &c->ch_layout,      0);
+							av_opt_set_chlayout(swr, "out_chlayout",    &out_ch_layout,     0);
+							av_channel_layout_uninit(&out_ch_layout);
 #else
 							av_opt_set_int(swr, "in_channel_layout",    c->channel_layout,  0);
-#endif
 							av_opt_set_int(swr, "out_channel_layout",   out_channel_layout, 0);
+#endif
 							av_opt_set_int(swr, "in_sample_rate",       c->sample_rate,     0);
 							av_opt_set_int(swr, "out_sample_rate",      out_sample_rate,    0);
 							av_opt_set_int(swr, "in_sample_fmt",        c->sample_fmt,      0);
@@ -1983,10 +2015,17 @@ static void FFMPEGThread(Context_t *context)
 							e = swr_init(swr);
 							if (e < 0)
 							{
-								ffmpeg_err("swr_init: %d (icl=%d ocl=%d isr=%d osr=%d isf=%d osf=%d\n",
-									-e, (int32_t)c->channel_layout, (int32_t)out_channel_layout, c->sample_rate, out_sample_rate, c->sample_fmt, AV_SAMPLE_FMT_S16);
+								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once per stream */
+								if (!swr_error_logged)
+								{
+									swr_error_logged = 1;
+									hal_info("[container_ffmpeg] swr_init: %d (ocl=0x%llx isr=%d osr=%d isf=%d osf=%d), PCM audio dropped\n",
+										e, (unsigned long long)out_channel_layout, c->sample_rate, out_sample_rate, (int)c->sample_fmt, (int)AV_SAMPLE_FMT_S16);
+								}
 								swr_free(&swr);
 								swr = NULL;
+								/* without a resampler there is nothing to convert this frame with */
+								break;
 							}
 						}
 
@@ -2011,11 +2050,9 @@ static void FFMPEGThread(Context_t *context)
 
 						/* resampled PCM: rebuild pcmExtradata from decode context */
 						memset(&pcmExtradata, 0, sizeof(pcmExtradata));
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-						pcmExtradata.channels              = c->ch_layout.nb_channels;
-#else
-						pcmExtradata.channels              = av_get_channel_layout_nb_channels(out_channel_layout);
-#endif
+						/* what the resampler puts out, which differs from the
+						   source when it downmixes */
+						pcmExtradata.channels              = out_channels;
 						pcmExtradata.bits_per_coded_sample = 16;
 						pcmExtradata.sample_rate           = out_sample_rate;
 						/* sample format data is always in native-endian order */

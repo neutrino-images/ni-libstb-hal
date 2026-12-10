@@ -157,7 +157,17 @@ static int PlaybackOpen(Context_t *context, PlayFiles_t *pFiles)
 
 	char *extension = NULL;
 
+	/* an earlier open that was never closed leaves its copy behind; it
+	 * goes, unless it is what we were handed, which is still read below */
+	char *old_uri = context->playback->uri;
 	context->playback->uri = strdup(uri);
+	if (old_uri != uri)
+		free(old_uri);
+	if (!context->playback->uri)
+	{
+		playback_err("out of memory\n");
+		return cERR_PLAYBACK_ERROR;
+	}
 
 	context->playback->isFile = 0;
 	context->playback->isHttp = 0;

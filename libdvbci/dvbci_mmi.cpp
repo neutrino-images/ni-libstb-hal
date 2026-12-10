@@ -7,6 +7,17 @@
 #include "dvbci_mmi.h"
 #include <ca_ci.h>
 
+/* text from the module into a field of size bytes, cut to fit and ended */
+static void mmi_copy_text(char *dst, size_t size, const unsigned char *src, int len)
+{
+	size_t n = len > 0 ? (size_t)len : 0;
+
+	if (n >= size)
+		n = size - 1;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
 eDVBCIMMISession::eDVBCIMMISession(eDVBCISlot *tslot)
 {
 	slot = tslot;
@@ -61,29 +72,24 @@ int eDVBCIMMISession::receivedAPDU(const unsigned char *tag, const void *data, i
 				break;
 			case 0x07: /* menu enq */
 			{
-				MMI_ENQUIRY_INFO *enquiry = (MMI_ENQUIRY_INFO *) malloc(sizeof(MMI_ENQUIRY_INFO));
-				memset(enquiry, 0, sizeof(MMI_ENQUIRY_INFO));
 				unsigned char *d = (unsigned char *)data;
-				unsigned char *max = ((unsigned char *)d) + len;
 
-				int textlen = len - 2;
-				if ((d + 2) > max)
+				if (len < 2)
 					break;
 
+				int textlen = len - 2;
 				int blind = *d++ & 1;
 				int alen = *d++;
 				printf("%d bytes text\n", textlen);
-				if ((d + textlen) > max)
-					break;
 
-				char str[textlen + 1];
-				memcpy(str, ((char *)d), textlen);
-				str[textlen] = '\0';
-				printf("enq-text: %s", str);
+				MMI_ENQUIRY_INFO *enquiry = (MMI_ENQUIRY_INFO *) calloc(1, sizeof(MMI_ENQUIRY_INFO));
+				if (!enquiry)
+					break;
 				enquiry->slot = slot->slot;
 				enquiry->blind = blind;
 				enquiry->answerlen = alen;
-				strcpy(enquiry->enquiryText, str);
+				mmi_copy_text(enquiry->enquiryText, sizeof(enquiry->enquiryText), d, textlen);
+				printf("enq-text: %s", enquiry->enquiryText);
 
 				/* Send a message to Neutrino cam_menu handler */
 				CA_MESSAGE *pMsg = (CA_MESSAGE *) malloc(sizeof(CA_MESSAGE));
@@ -102,8 +108,12 @@ int eDVBCIMMISession::receivedAPDU(const unsigned char *tag, const void *data, i
 			case 0x09: /* menu last */
 			case 0x0c: /* list last */
 			{
-				MMI_MENU_LIST_INFO *listInfo = (MMI_MENU_LIST_INFO *) malloc(sizeof(MMI_MENU_LIST_INFO));
-				memset(listInfo, 0, sizeof(MMI_MENU_LIST_INFO));
+				if (len < 1)
+					break;
+
+				MMI_MENU_LIST_INFO *listInfo = (MMI_MENU_LIST_INFO *) calloc(1, sizeof(MMI_MENU_LIST_INFO));
+				if (!listInfo)
+					break;
 
 				listInfo->slot = slot->slot;
 				listInfo->choice_nb = 0;
@@ -116,9 +126,6 @@ int eDVBCIMMISession::receivedAPDU(const unsigned char *tag, const void *data, i
 					printf("menu_last\n");
 				else
 					printf("list_last\n");
-
-				if (d > max)
-					break;
 
 				int n = *d++;
 
@@ -135,27 +142,25 @@ int eDVBCIMMISession::receivedAPDU(const unsigned char *tag, const void *data, i
 
 					//printf("text tag: %02x %02x %02x\n", d[0], d[1], d[2]);
 					d += 3;
+					if (d >= max)
+						break;
 					d += eDVBCISession::parseLengthField(d, textlen);
 
 					printf("%d bytes text > ", textlen);
-					if ((d + textlen) > max)
+					if (textlen < 0 || d > max || textlen > max - d)
 						break;
-
-					char str[textlen + 1];
-					memcpy(str, ((char *)d), textlen);
-					str[textlen] = '\0';
 
 					int type = pos++;
 
 					if (type == 0) /* title */
-						strcpy(listInfo->title, str);
+						mmi_copy_text(listInfo->title, sizeof(listInfo->title), d, textlen);
 					else if (type == 1) /* subtitle */
-						strcpy(listInfo->subtitle, str);
+						mmi_copy_text(listInfo->subtitle, sizeof(listInfo->subtitle), d, textlen);
 					else if (type == 2) /* bottom */
-						strcpy(listInfo->bottom, str);
-					else /* text */
+						mmi_copy_text(listInfo->bottom, sizeof(listInfo->bottom), d, textlen);
+					else if (listInfo->choice_nb < MAX_MMI_ITEMS) /* text */
 					{
-						strcpy(listInfo->choice_item[listInfo->choice_nb], str);
+						mmi_copy_text(listInfo->choice_item[listInfo->choice_nb], sizeof(listInfo->choice_item[0]), d, textlen);
 						listInfo->choice_nb++;
 						printf("%d. ", listInfo->choice_nb);
 						//printf("%s\n", listInfo->choice_item[listInfo->choice_nb - 1]);

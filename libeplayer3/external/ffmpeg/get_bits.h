@@ -98,7 +98,7 @@ typedef struct GetBitContext
 
 #define OPEN_READER_NOSIZE(name, gb)            \
 	unsigned int name ## _index = (gb)->index;  \
-	unsigned int av_unused name ## _cache
+	av_unused unsigned int name ## _cache
 
 #define OPEN_READER(name, gb) OPEN_READER_NOSIZE(name, gb)
 #define BITS_AVAILABLE(name, gb) 1

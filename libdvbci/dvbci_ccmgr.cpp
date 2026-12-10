@@ -187,6 +187,20 @@ struct cert_ctx
 	X509 *ci_device_cert;
 };
 
+static void cert_ctx_free(struct cert_ctx *ctx)
+{
+	if (!ctx)
+		return;
+
+	/* the store holds its own references to what was added to it */
+	X509_free(ctx->ci_device_cert);
+	X509_free(ctx->ci_cust_cert);
+	X509_free(ctx->device_cert);
+	X509_free(ctx->cust_cert);
+	X509_STORE_free(ctx->store);
+	free(ctx);
+}
+
 static int verify_cb(int /*ok*/, X509_STORE_CTX *ctx)
 {
 	if (X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_NOT_YET_VALID)
@@ -450,6 +464,12 @@ static bool element_set(struct cc_ctrl_data *cc_data, unsigned int id, const uin
 
 	free(e->data);
 	e->data = (uint8_t *)malloc(size);
+	if (!e->data && size)
+	{
+		memset(e, 0, sizeof(struct element));
+		fprintf(stderr, "out of memory\n");
+		return false;
+	}
 	memcpy(e->data, data, size);
 	e->size = size;
 	e->valid = true;
@@ -464,6 +484,8 @@ static bool element_set_certificate(struct cc_ctrl_data *cc_data, unsigned int i
 	unsigned char *cert_der = NULL;
 	int cert_len;
 
+	bool ret = true;
+
 	cert_len = i2d_X509(cert, &cert_der);
 	if (cert_len <= 0)
 	{
@@ -471,20 +493,23 @@ static bool element_set_certificate(struct cc_ctrl_data *cc_data, unsigned int i
 		return false;
 	}
 
+	/* element_set() keeps a copy */
 	if (!element_set(cc_data, id, cert_der, cert_len))
 	{
 		printf("cannot store element (%d)\n", id);
-		return false;
+		ret = false;
 	}
 
-	return true;
+	OPENSSL_free(cert_der);
+
+	return ret;
 }
 
 static bool element_set_hostid_from_certificate(struct cc_ctrl_data *cc_data, unsigned int id, X509 *cert)
 {
 	X509_NAME *subject;
 	int nid_cn = OBJ_txt2nid("CN");
-	char hostid[20];
+	char hostid[20] = "";
 	uint8_t bin_hostid[8];
 
 	if ((id != 5) && (id != 6))
@@ -770,6 +795,12 @@ static int check_ci_certificates(struct cc_ctrl_data *cc_data)
 	}
 #endif
 
+	/* those of an earlier authentication */
+	X509_free(ctx->ci_device_cert);
+	ctx->ci_device_cert = NULL;
+	X509_free(ctx->ci_cust_cert);
+	ctx->ci_cust_cert = NULL;
+
 	/* import CICAM_BrandCert */
 	if ((ctx->ci_cust_cert = import_ci_certificates(cc_data, 8)) == NULL)
 	{
@@ -861,6 +892,11 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 	if (!cc_data->cert_ctx)
 	{
 		ctx = (struct cert_ctx *)calloc(1, sizeof(struct cert_ctx));
+		if (!ctx)
+		{
+			fprintf(stderr, "out of memory\n");
+			return -1;
+		}
 		cc_data->cert_ctx = ctx;
 	}
 	else
@@ -868,8 +904,14 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 		ctx = cc_data->cert_ctx;
 	}
 
-	/* load certificates and device key */
-	certificate_load_and_check(ctx, ROOT_CERT);
+	/* load certificates and device key; the root CA only once, as it makes
+	 * the store, and those of an earlier challenge are let go first */
+	if (!ctx->store)
+		certificate_load_and_check(ctx, ROOT_CERT);
+	X509_free(ctx->device_cert);
+	ctx->device_cert = NULL;
+	X509_free(ctx->cust_cert);
+	ctx->cust_cert = NULL;
 	ctx->cust_cert = certificate_load_and_check(ctx, CUSTOMER_CERT);
 	ctx->device_cert = certificate_load_and_check(ctx, DEVICE_CERT);
 
@@ -1405,6 +1447,7 @@ void eDVBCIContentControlManagerSession::ci_ccmgr_doClose(eDVBCISlot *tslot)
 
 	element_init(data);
 	EVP_PKEY_free(data->rsa_device_key);
+	cert_ctx_free(data->cert_ctx);
 	free(data);
 	tslot->private_data = NULL;
 }

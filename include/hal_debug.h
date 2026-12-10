@@ -14,11 +14,19 @@
 
 extern int debuglevel;
 
+/* the pointer is only printed, never read: tell newer gcc so, which would
+ * otherwise warn that 'this' may be used uninitialized in constructors */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 10
+#define HAL_PTR_NOT_READ __attribute__((access(none, 2)))
+#else
+#define HAL_PTR_NOT_READ
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-void _hal_debug(int facility, const void *, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-void _hal_info(int facility, const void *, const char *fmt, ...)  __attribute__((format(printf, 3, 4)));
+void _hal_debug(int facility, const void *, const char *fmt, ...) __attribute__((format(printf, 3, 4))) HAL_PTR_NOT_READ;
+void _hal_info(int facility, const void *, const char *fmt, ...)  __attribute__((format(printf, 3, 4))) HAL_PTR_NOT_READ;
 #ifdef __cplusplus
 }
 #endif

@@ -1037,7 +1037,7 @@ PlaybackHandler_t PlaybackHandler =
 	0,          //isSubtitle
 	0,          //abortRequested
 	&Command,   //Command
-	"",         //uri
+	NULL,       //uri
 	0,          //size
 	0,          //noprobe
 	0,          //isLoopMode

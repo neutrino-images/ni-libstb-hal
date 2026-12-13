@@ -735,8 +735,6 @@ int cVideo::Start(void * /*PcrChannel*/, unsigned short /*PcrPid*/, unsigned sho
 int cVideo::Stop(bool blank)
 {
 	hal_debug("#%d: %s(%d)\n", devnum, __func__, blank);
-	/* DIAG showframe: every Stop with its state, to see what left the plane blank */
-	printf("[video-diag] Stop(%d) blank_mode %d playstate %d stillpicture %d fd %d\n", blank, blank_mode, playstate, stillpicture, fd);
 	if (stillpicture)
 	{
 		hal_debug("%s: stillpicture == true\n", __func__);
@@ -749,8 +747,6 @@ int cVideo::Stop(bool blank)
 
 int cVideo::setBlank(int enable)
 {
-	/* DIAG showframe */
-	printf("[video-diag] setBlank(%d) blank_mode %d playstate %d stillpicture %d fd %d\n", enable, blank_mode, playstate, stillpicture, fd);
 	fop(ioctl, VIDEO_PLAY);
 	fop(ioctl, VIDEO_CONTINUE);
 	if (enable)
@@ -854,12 +850,6 @@ bool cVideo::ShowPicture(const char *fname)
 {
 	bool ret = false;
 	hal_debug("%s(%s)\n", __func__, fname);
-	/* DIAG showframe: on the E4HD 4K Ultra a picture after a blanking
-	 * Stop(1) stays invisible (UPnP browser, Mediathek), while it shows
-	 * after setBlank(false). This line is printed for every picture, so a
-	 * log without it is from an image without this patch. */
-	printf("[video-diag] ShowPicture(%s) blank_mode %d playstate %d stillpicture %d fd %d standby %d\n",
-		fname, blank_mode, playstate, stillpicture, fd, video_standby);
 	if (video_standby)
 	{
 		/* does not work and the driver does not seem to like it */
@@ -878,15 +868,6 @@ bool cVideo::ShowPicture(const char *fname)
 	{
 		return ret;
 	}
-	/* DIAG showframe, trial: take the plane out of the blank state the
-	 * way setBlank(false) does, before the picture goes in */
-	if (blank_mode)
-	{
-		printf("[video-diag] ShowPicture: plane blank, unblanking first\n");
-		fop(ioctl, VIDEO_PLAY);
-		fop(ioctl, VIDEO_CONTINUE);
-		Start();
-	}
 	closeDevice();
 	openDevice();
 	if (fd >= 0)
@@ -902,12 +883,19 @@ bool cVideo::ShowPicture(const char *fname)
 		unsigned char iframe[8192];
 		memset(iframe, 0xff, sizeof(iframe));
 		write_all(fd, iframe, 8192);
+		/* VIDEO_STOP freezes what the decoder shows by then. The E4HD 4K
+		 * Ultra and the identical Protek 4K take longer to put the picture
+		 * out, e.g. after a web TV channel in another format; stopped after
+		 * 150 ms, the plane stays black. */
+#if BOXMODEL_E4HDULTRA || BOXMODEL_PROTEK4K
+		usleep(500000);
+#else
 		usleep(150000);
+#endif
 		ioctl(fd, VIDEO_STOP, 0);
 		ioctl(fd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
 		ret = true;
 	}
-	printf("[video-diag] ShowPicture(%s) done: ret %d fd %d\n", fname, ret, fd);
 	return ret;
 }
 

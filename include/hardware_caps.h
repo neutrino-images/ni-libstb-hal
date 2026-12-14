@@ -55,6 +55,8 @@ typedef struct hw_caps
 	char boxarch[64];
 	int boxtype;
 	int has_CI;
+	char update_filemask[8]; /* file extension of a local update image, "" if there is none */
+	char update_mtd[16]; /* mtd an update writes when the system partition is not in /proc/mtd, "" if there is no flash */
 } hw_caps_t;
 
 hw_caps_t *get_hwcaps(void);

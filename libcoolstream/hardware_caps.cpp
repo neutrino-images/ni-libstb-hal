@@ -82,12 +82,17 @@ hw_caps_t *get_hwcaps(void)
 	caps.force_tuner_2G = 0;
 	strcpy(caps.startup_file, "");
 	strcpy(caps.boxvendor, "Coolstream");
+	/* an update is an img for the system partition;
+	   mtd3 on the HD1 series, mtd0 on the HD2 series */
+	strcpy(caps.update_filemask, "img");
+	strcpy(caps.update_mtd, "/dev/mtd0");
 	switch (rev) {
 	case 6:
 	case 7: // Black Stallion Edition
 		strcpy(caps.boxmodel, "nevis");
 		strcpy(caps.boxname, "HD1");
 		strcpy(caps.boxarch, "Nevis");
+		strcpy(caps.update_mtd, "/dev/mtd3");
 		caps.force_tuner_2G = 1;
 		// only the SAT-HD1 has a fan
 		if (frontend0_is_sat() == 0)
@@ -98,6 +103,7 @@ hw_caps_t *get_hwcaps(void)
 		// the Neo Twin is a Neo with two frontends
 		strcpy(caps.boxname, frontend_count() > 1 ? "Neo Twin" : "Neo");
 		strcpy(caps.boxarch, "Nevis");
+		strcpy(caps.update_mtd, "/dev/mtd3");
 		caps.force_tuner_2G = 1;
 		break;
 	case 9:
@@ -109,6 +115,7 @@ hw_caps_t *get_hwcaps(void)
 		strcpy(caps.boxmodel, "nevis");
 		strcpy(caps.boxname, "Zee");
 		strcpy(caps.boxarch, "Nevis");
+		strcpy(caps.update_mtd, "/dev/mtd3");
 		caps.force_tuner_2G = 1;
 		break;
 	case 11:

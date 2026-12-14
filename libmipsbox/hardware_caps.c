@@ -28,6 +28,9 @@ hw_caps_t *get_hwcaps(void)
 
 	memset(&caps, 0, sizeof(hw_caps_t));
 
+	/* an update is a tgz, flashed by ofgwrite */
+	strcpy(caps.update_filemask, "tgz");
+
 	caps.pip_devs = 0;
 	if (access("/dev/dvb/adapter0/video1", F_OK) != -1)
 		caps.pip_devs = 1;

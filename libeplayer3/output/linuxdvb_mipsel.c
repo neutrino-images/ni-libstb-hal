@@ -370,6 +370,16 @@ int LinuxDvbStop(Context_t *context __attribute__((unused)), char *type)
 
 	linuxdvb_printf(10, "v%d a%d\n", video, audio);
 
+	/* The writer holds the mutex while it is in write(), which blocks as long
+	   as the decoder takes nothing (frozen or stalled). Clear the buffers
+	   before taking the mutex: that write returns, the writer sees
+	   PlaybackDieNow (set by PlaybackStop) and lets go of the mutex. Both
+	   buffers, whichever type is stopped: the writer may wait on the other. */
+	if (videofd != -1)
+		ioctl(videofd, VIDEO_CLEAR_BUFFER);
+	if (audiofd != -1)
+		ioctl(audiofd, AUDIO_CLEAR_BUFFER);
+
 	getLinuxDVBMutex();
 
 	if (video && videofd != -1)

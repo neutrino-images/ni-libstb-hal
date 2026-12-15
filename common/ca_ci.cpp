@@ -1261,7 +1261,7 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 
 		while ((*it)->sendqueue.size())
 		{
-			delete [](*it)->sendqueue.top().data;
+			free((*it)->sendqueue.top().data);
 			(*it)->sendqueue.pop();
 		}
 
@@ -1355,7 +1355,7 @@ void cCA::ci_removed(eDVBCISlot *slot)
 
 	while (slot->sendqueue.size())
 	{
-		delete [] slot->sendqueue.top().data;
+		free(slot->sendqueue.top().data);
 		slot->sendqueue.pop();
 	}
 	slot->camIsReady = false;
@@ -1455,7 +1455,7 @@ FROM_FIRST:
 						int res = write(slot->fd, qe.data, qe.len);
 						if (res >= 0 && (unsigned int)res == qe.len)
 						{
-							delete [] qe.data;
+							free(qe.data);
 							slot->sendqueue.pop();
 						}
 						else

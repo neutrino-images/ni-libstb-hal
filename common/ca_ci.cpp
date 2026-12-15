@@ -1200,6 +1200,19 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 	}
 	if (haveFound)
 	{
+		/* FIXME: the reset tears the slot down in the caller's thread.
+		 * It sets eStatusReset and waits a fixed 200 ms for the slot
+		 * thread to park in slot_pollthread(), but nothing confirms that
+		 * the slot thread has left the message it was handling. A CI+
+		 * authentication still running then works on the session data
+		 * and element buffers that ci_ccmgr_doClose() frees below, and on
+		 * sessions whose table entries deleteSessions() clears. The
+		 * teardown belongs in the slot thread: request the reset, let
+		 * slot_pollthread() close the sessions between two messages, and
+		 * wait for that. A handshake on the status alone does not do,
+		 * ci_inserted() and ci_removed() set it as well. Until then
+		 * ci_ccmgr_doClose() leaves the device key and the certificate
+		 * context allocated. */
 		(*it)->status = eStatusReset;
 		usleep(200000);
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE

@@ -187,20 +187,6 @@ struct cert_ctx
 	X509 *ci_device_cert;
 };
 
-static void cert_ctx_free(struct cert_ctx *ctx)
-{
-	if (!ctx)
-		return;
-
-	/* the store holds its own references to what was added to it */
-	X509_free(ctx->ci_device_cert);
-	X509_free(ctx->ci_cust_cert);
-	X509_free(ctx->device_cert);
-	X509_free(ctx->cust_cert);
-	X509_STORE_free(ctx->store);
-	free(ctx);
-}
-
 static int verify_cb(int /*ok*/, X509_STORE_CTX *ctx)
 {
 	if (X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_NOT_YET_VALID)
@@ -1459,9 +1445,12 @@ void eDVBCIContentControlManagerSession::ci_ccmgr_doClose(eDVBCISlot *tslot)
 	if (!data)
 		return;
 
+	/* The device key and the certificate context with its store and
+	 * certificates are not freed here, so a close leaks whichever of
+	 * them an authentication loaded: a module reset runs this close in
+	 * the caller's thread while the slot thread may still sign with the
+	 * key or check a certificate (see the FIXME in cCA::ModuleReset()). */
 	element_init(data);
-	EVP_PKEY_free(data->rsa_device_key);
-	cert_ctx_free(data->cert_ctx);
 	free(data);
 	tslot->private_data = NULL;
 }

@@ -151,10 +151,11 @@ typedef enum
 
 /* What the television asks of the box over CEC, handed to the callback set
    with cVideo::SetCECEventCallback. It runs on the CEC thread; the receiver
-   decides by its own settings whether to act. */
+   decides by its own settings whether to act, and before it acts asks
+   cVideo::IsCECEventCurrent whether the request still holds. */
 typedef enum
 {
-	VIDEO_HDMI_CEC_EVENT_WAKEUP = 1,	// the television switched to the box
+	VIDEO_HDMI_CEC_EVENT_WAKEUP = 1,	// the television switched to the box or came on showing it
 	VIDEO_HDMI_CEC_EVENT_SLEEP = 2,		// the television switched away or went to standby
 	VIDEO_HDMI_CEC_EVENT_POWER = 3		// power key on the television's remote
 } VIDEO_HDMI_CEC_EVENT;
@@ -277,6 +278,9 @@ class cVideo
 		int GetAudioDestination();
 		void SetAudioDestination(int audio_dest);
 		void SetCECEventCallback(void (*callback)(int));
+		/* Whether the request a VIDEO_HDMI_CEC_EVENT reported still holds: the
+		   television may have switched back, gone to standby or come on since. */
+		bool IsCECEventCurrent(int event);
 		bool ShowPicture(const char *fname);
 		void StopPicture();
 		void Standby(unsigned int bOn);

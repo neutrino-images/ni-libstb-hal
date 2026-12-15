@@ -304,7 +304,7 @@ void hdmi_cec::Reconfigure()
 		ClaimLogicalAddress();
 	}
 	GetCECAddressInfo();
-	if (autoview_cec_activ && !standby)
+	if (autoview_cec_activ && !Asleep())
 		ViewOn();
 }
 
@@ -405,7 +405,13 @@ void hdmi_cec::SendActiveSource()
 
 void hdmi_cec::Notify(VIDEO_HDMI_CEC_EVENT event)
 {
-	hal_info(GREEN "[CEC] event %d (standby %d, active source %d)\n" NORMAL, (int)event, standby, active_source);
+	bool asleep, source;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		asleep = standby;
+		source = active_source;
+	}
+	hal_info(GREEN "[CEC] event %d (standby %d, active source %d)\n" NORMAL, (int)event, asleep, source);
 	if (event_callback)
 		event_callback((int)event);
 }
@@ -419,28 +425,62 @@ void hdmi_cec::SourceChange(const unsigned char *path, const char *what)
 	if (physicalAddress[0] == 0xff && physicalAddress[1] == 0xff)
 		return; // the box has no address on the bus, so nothing is about it
 
-	tv_slept = false; // switching inputs, the television is on
+	const bool to_box = (path[0] == physicalAddress[0] && path[1] == physicalAddress[1]);
+	bool wake, sleep;
+	/* noted before the receiver hears of it: the standby it may start reads
+	   other_source to leave the television on, and it asks EventCurrent()
+	   whether the request still holds */
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		wake = to_box && standby;
+		sleep = !to_box && active_source && !standby;
+		active_source = to_box;
+		other_source = !to_box;
+		tv_slept = false; // switching inputs, the television is on
+	}
 
-	if (path[0] == physicalAddress[0] && path[1] == physicalAddress[1])
+	if (to_box)
 	{
 		hal_info(GREEN "[CEC] %s %02X%02X: switched to the box\n" NORMAL, what, path[0], path[1]);
-		active_source = true;
-		other_source = false;
-		if (standby)
+		if (wake)
 			Notify(VIDEO_HDMI_CEC_EVENT_WAKEUP);
 		SendActiveSource();
 	}
 	else
 	{
 		hal_info(GREEN "[CEC] %s %02X%02X: switched away from the box (%02X%02X)\n" NORMAL, what, path[0], path[1], physicalAddress[0], physicalAddress[1]);
-		/* set before the receiver hears of it: the standby it may start reads
-		   other_source to leave the television on */
-		const bool was_source = active_source;
-		active_source = false;
-		other_source = true;
-		if (was_source && !standby)
+		if (sleep)
 			Notify(VIDEO_HDMI_CEC_EVENT_SLEEP);
 	}
+}
+
+/* Whether a request reported to the receiver still holds when the receiver
+   gets to it, which may be much later: the television may have switched
+   back to the box, gone to standby or come on since. */
+bool hdmi_cec::EventCurrent(int event)
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	switch (event)
+	{
+		case VIDEO_HDMI_CEC_EVENT_WAKEUP:
+			return active_source && !tv_slept;
+		case VIDEO_HDMI_CEC_EVENT_SLEEP:
+			return other_source || tv_slept;
+		default:
+			return true; // the power key on the television's remote
+	}
+}
+
+bool hdmi_cec::Asleep()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return standby;
+}
+
+bool hdmi_cec::TvOff()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return tv_off;
 }
 
 /* The kernel tells of a new state of the adapter, mostly a new physical address
@@ -526,15 +566,20 @@ void hdmi_cec::SetCECAutoView(bool state)
 void hdmi_cec::SetCECState(bool state)
 {
 	struct cec_message message;
+	bool shows_other;
 
-	standby = state;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		standby = state;
+		shows_other = other_source;
+		if (standby_cec_activ && state && !other_source)
+			tv_slept = true;
+	}
 
-	if ((standby_cec_activ) && state && other_source)
+	if ((standby_cec_activ) && state && shows_other)
 		hal_info(GREEN "[CEC] the television shows another source, leaving it on\n" NORMAL);
 	else if ((standby_cec_activ) && state)
 	{
-		tv_slept = true;
-
 		message.initiator = logicalAddress;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
 		message.data[0] = CEC_MSG_STANDBY;
@@ -574,7 +619,7 @@ void hdmi_cec::ViewOn()
 #if BOXMODEL_VUPLUS_ALL || BOXMODEL_HISILICON
 	int cnt = 0;
 
-	while (tv_off && (cnt < 5))
+	while (TvOff() && (cnt < 5))
 	{
 #endif
 
@@ -597,9 +642,12 @@ void hdmi_cec::ViewOn()
 
 	GetCECAddressInfo();
 
-	active_source = true;
-	other_source = false;
-	tv_slept = false;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		active_source = true;
+		other_source = false;
+		tv_slept = false;
+	}
 	SendActiveSource();
 
 	message.initiator = logicalAddress;
@@ -829,7 +877,7 @@ void hdmi_cec::run()
 	std::array<struct epoll_event, EPOLL_MAX_EVENTS> events;
 
 	GetCECAddressInfo();
-	if (autoview_cec_activ && !standby)
+	if (autoview_cec_activ && !Asleep())
 		ViewOn();
 
 	while (running)
@@ -928,10 +976,21 @@ void hdmi_cec::Receive(int what)
 					   last: any device may ask to learn the source, and a
 					   television that stayed on asks as well. */
 					const bool from_tv = (rxmessage.initiator == CEC_LOG_ADDR_TV);
-					const bool wake = standby && from_tv && tv_slept && active_source;
-					if (from_tv)
-						tv_slept = false;
-					if (!standby)
+					bool asleep, wake;
+					{
+						OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+						asleep = standby;
+						wake = standby && from_tv && tv_slept && active_source;
+						if (from_tv)
+							tv_slept = false;
+						if (!standby)
+						{
+							// the answer makes the box the source shown
+							active_source = true;
+							other_source = false;
+						}
+					}
+					if (!asleep)
 						SendActiveSource();
 					else if (wake)
 						Notify(VIDEO_HDMI_CEC_EVENT_WAKEUP);
@@ -978,24 +1037,19 @@ void hdmi_cec::Receive(int what)
 					txmessage.destination = rxmessage.initiator;
 					txmessage.initiator = rxmessage.destination;
 					txmessage.data[0] = GetResponseOpcode((cec_opcode)rxmessage.opcode);
-					txmessage.data[1] = standby ? CEC_POWER_STATUS_STANDBY : CEC_POWER_STATUS_ON;
+					txmessage.data[1] = Asleep() ? CEC_POWER_STATUS_STANDBY : CEC_POWER_STATUS_ON;
 					txmessage.length = 2;
 					SendCECMessage(txmessage);
 					break;
 				}
 				case CEC_OPCODE_REPORT_POWER_STATUS:
 				{
-					if ((rxmessage.data[1] == CEC_POWER_STATUS_ON) || (rxmessage.data[1] == CEC_POWER_STATUS_IN_TRANSITION_STANDBY_TO_ON))
+					const bool on = (rxmessage.data[1] == CEC_POWER_STATUS_ON) || (rxmessage.data[1] == CEC_POWER_STATUS_IN_TRANSITION_STANDBY_TO_ON);
+					hal_info(GREEN "[CEC] %s reporting state %s (%d)\n" NORMAL, ToString((cec_logical_address)rxmessage.initiator), on ? "on" : "off", rxmessage.data[1]);
+					if (rxmessage.initiator == CEC_OP_PRIM_DEVTYPE_TV)
 					{
-						hal_info(GREEN "[CEC] %s reporting state on (%d)\n" NORMAL, ToString((cec_logical_address)rxmessage.initiator), rxmessage.data[1]);
-						if (rxmessage.initiator == CEC_OP_PRIM_DEVTYPE_TV)
-							tv_off = false;
-					}
-					else
-					{
-						hal_info(GREEN "[CEC] %s reporting state off (%d)\n" NORMAL, ToString((cec_logical_address)rxmessage.initiator), rxmessage.data[1]);
-						if (rxmessage.initiator == CEC_OP_PRIM_DEVTYPE_TV)
-							tv_off = true;
+						OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+						tv_off = !on;
 					}
 					break;
 				}
@@ -1003,9 +1057,14 @@ void hdmi_cec::Receive(int what)
 				{
 					if (rxmessage.initiator == CEC_OP_PRIM_DEVTYPE_TV)
 					{
-						tv_off = true;
-						tv_slept = true;
-						if (!standby)
+						bool asleep;
+						{
+							OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+							tv_off = true;
+							tv_slept = true;
+							asleep = standby;
+						}
+						if (!asleep)
 							Notify(VIDEO_HDMI_CEC_EVENT_SLEEP);
 					}
 					break;
@@ -1022,7 +1081,7 @@ void hdmi_cec::Receive(int what)
 					// power from the television's remote wakes the box, and does nothing while it is on
 					if (code == KEY_POWER)
 					{
-						if (standby && keypressed)
+						if (keypressed && Asleep())
 							Notify(VIDEO_HDMI_CEC_EVENT_POWER);
 					}
 					else

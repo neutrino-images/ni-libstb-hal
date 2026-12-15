@@ -87,12 +87,17 @@ class hdmi_cec : public OpenThreads::Thread
 		void ReplyDeckStatus(unsigned char destination);
 		int wakeFd;	// eventfd the CEC thread waits on beside the device
 		void Wake();
-		OpenThreads::Mutex state_lock;	// guards what other threads hand to the CEC thread
+		/* guards standby, tv_off, active_source, other_source and tv_slept,
+		   which the CEC thread shares with the caller's thread, and what
+		   other threads hand to the CEC thread */
+		OpenThreads::Mutex state_lock;
 		bool reconfigure;	// a new mode waits for the CEC thread
 		unsigned char requested_type;	// that mode
 		void ClaimLogicalAddress();
 		void Reconfigure();
 		void ViewOn();
+		bool Asleep();
+		bool TvOff();
 		unsigned char audio_destination;
 		void (*event_callback)(int);
 		void SendActiveSource();
@@ -119,6 +124,7 @@ class hdmi_cec : public OpenThreads::Thread
 		int GetAudioDestination() { return (int)audio_destination; }
 		void SetAudioDestination(int audio_dest);
 		void SetEventCallback(void (*callback)(int)) { event_callback = callback; }
+		bool EventCurrent(int event);
 };
 
 #endif // __HDMI_CEC_H__

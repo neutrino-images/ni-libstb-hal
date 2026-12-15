@@ -1116,7 +1116,9 @@ cCA::cCA(int Slots)
 
 	for (int i = 0; i < Slots; i++)
 	{
-		eDVBCISlot *slot = (eDVBCISlot *) malloc(sizeof(eDVBCISlot));
+		/* new with (): the slot holds C++ containers that need their
+		 * constructors, and every other field starts zeroed */
+		eDVBCISlot *slot = new eDVBCISlot();
 		slot->slot = i;
 		slot->fd = -1;
 		slot->connection_id = 0;

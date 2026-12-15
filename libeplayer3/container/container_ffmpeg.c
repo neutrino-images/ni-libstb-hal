@@ -771,6 +771,18 @@ static int32_t streamIdUsed(const AVFormatContext *ctx, uint32_t n, int id)
 	return 0;
 }
 
+/* Whether stream is video that Codec2Encoding names an encoding for and
+ * not an attached picture (AV_DISPOSITION_ATTACHED_PIC). */
+static int32_t isVideoWithEncoding(AVStream *stream)
+{
+	int32_t version = 0;
+	if (get_codecpar(stream)->codec_type != AVMEDIA_TYPE_VIDEO || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+		return 0;
+	return Codec2Encoding((int32_t)get_codecpar(stream)->codec_id, (int32_t)get_codecpar(stream)->codec_type,
+		(uint8_t *)get_codecpar(stream)->extradata, (int)get_codecpar(stream)->extradata_size,
+		(int)get_codecpar(stream)->profile, &version) != NULL;
+}
+
 static int hls_ad_debug_enabled(void)
 {
 	static int initialized = 0;
@@ -3698,11 +3710,15 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 						 * which need not start with the best one: take the
 						 * program with the highest variant bitrate. Without
 						 * bitrates (e.g. a TS with several programs) this is
-						 * the first program with video, as before.
-						 * A live HLS stream is not probed (no
-						 * avformat_find_stream_info), so its video streams
-						 * have no width yet: with a variant bitrate the
-						 * video codec type is enough. */
+						 * the first program with video of a known width, as
+						 * before. A live HLS stream is not probed (no
+						 * avformat_find_stream_info), so the width of its
+						 * video may still be unknown: with a variant bitrate
+						 * a video stream is enough. Only video that
+						 * isVideoWithEncoding accepts counts: a variant of a
+						 * codec without an encoding, or an audio variant with
+						 * a cover picture, would otherwise displace the
+						 * others. */
 						AVDictionaryEntry *e = av_dict_get(p->metadata, "variant_bitrate", NULL, 0);
 						int64_t bitrate = e ? strtoll(e->value, NULL, 10) : 0;
 						uint32_t m = 0;
@@ -3711,7 +3727,7 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 						for (m = 0; m < p->nb_stream_indexes; m++)
 						{
 							AVStream *s = avContext->streams[p->stream_index[m]];
-							if (get_codecpar(s)->codec_type == AVMEDIA_TYPE_VIDEO && (bitrate > 0 || get_codecpar(s)->width > 0))
+							if (isVideoWithEncoding(s) && (bitrate > 0 || get_codecpar(s)->width > 0))
 							{
 								ffmpeg_printf(1, "cAVIdx[%d]: PROGRAM ID: %d, width [%d], bitrate %lld\n", cAVIdx, (int32_t)p->id, (int32_t)get_codecpar(s)->width, (long long)bitrate);
 								stream_index = p->stream_index;

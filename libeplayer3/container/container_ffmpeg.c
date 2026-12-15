@@ -3674,8 +3674,9 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 		else if (avContext->nb_programs > 0)
 		{
 			uint32_t n = 0;
+			int64_t best_bitrate = -1;
 			ffmpeg_printf(1, "cAVIdx[%d]: stream with multi programs: num of programs %d\n", cAVIdx, avContext->nb_programs);
-			for (n = 0; n < avContext->nb_programs && (nb_stream_indexes == 0 || stream_index == NULL); n++)
+			for (n = 0; n < avContext->nb_programs; n++)
 			{
 				AVProgram *p = avContext->programs[n];
 				if (p->nb_stream_indexes)
@@ -3692,15 +3693,30 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 					}
 					else
 					{
+						/* the HLS demuxer makes one program per variant of
+						 * the master playlist, in the order of the playlist,
+						 * which need not start with the best one: take the
+						 * program with the highest variant bitrate. Without
+						 * bitrates (e.g. a TS with several programs) this is
+						 * the first program with video, as before.
+						 * A live HLS stream is not probed (no
+						 * avformat_find_stream_info), so its video streams
+						 * have no width yet: with a variant bitrate the
+						 * video codec type is enough. */
+						AVDictionaryEntry *e = av_dict_get(p->metadata, "variant_bitrate", NULL, 0);
+						int64_t bitrate = e ? strtoll(e->value, NULL, 10) : 0;
 						uint32_t m = 0;
+						if (bitrate <= best_bitrate)
+							continue;
 						for (m = 0; m < p->nb_stream_indexes; m++)
 						{
 							AVStream *s = avContext->streams[p->stream_index[m]];
-							if (get_codecpar(s)->codec_type == AVMEDIA_TYPE_VIDEO && get_codecpar(s)->width > 0)
+							if (get_codecpar(s)->codec_type == AVMEDIA_TYPE_VIDEO && (bitrate > 0 || get_codecpar(s)->width > 0))
 							{
-								ffmpeg_printf(1, "cAVIdx[%d]: PROGRAM ID: %d, width [%d]\n", cAVIdx, (int32_t)p->id, (int32_t)get_codecpar(s)->width);
+								ffmpeg_printf(1, "cAVIdx[%d]: PROGRAM ID: %d, width [%d], bitrate %lld\n", cAVIdx, (int32_t)p->id, (int32_t)get_codecpar(s)->width, (long long)bitrate);
 								stream_index = p->stream_index;
 								nb_stream_indexes = p->nb_stream_indexes;
+								best_bitrate = bitrate;
 								break;
 							}
 						}

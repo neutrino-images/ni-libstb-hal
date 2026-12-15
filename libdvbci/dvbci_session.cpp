@@ -96,9 +96,21 @@ void eDVBCISession::sendSPDU(eDVBCISlot *slot, unsigned char tag, const void *da
 {
 	unsigned char pkt[4096];
 	unsigned char *ptr = pkt;
+	unsigned char lenfield[3];
+	int l = buildLengthField(lenfield, len + 2);
+
+	/* tag, length field, session body, session number and APDU; the
+	 * module decides the size of some answers, the content control data
+	 * confirmation among them */
+	if (len < 0 || alen < 0 || len > (int)sizeof(pkt) || alen > (int)sizeof(pkt) - 1 - l - len - 2)
+	{
+		printf("[CI SESS] SPDU with a body of %d and an APDU of %d bytes does not fit\n", len, alen);
+		return;
+	}
 
 	*ptr++ = tag;
-	ptr += buildLengthField(ptr, len + 2);
+	memcpy(ptr, lenfield, l);
+	ptr += l;
 	if (data)
 		memcpy(ptr, data, len);
 	ptr += len;

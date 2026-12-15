@@ -25,6 +25,7 @@
 #include <OpenThreads/Mutex>
 
 #include <atomic>
+#include <cstdint>
 
 #include "video_lib.h"
 
@@ -85,14 +86,18 @@ class hdmi_cec : public OpenThreads::Thread
 		bool active_source;
 		bool other_source;	// another device is known to be the active source
 		bool tv_slept;	// the television went to standby and was not seen on since
+		/* until when a power report of the television answers the query sent
+		   with the standby, in milliseconds of the monotonic clock; 0: none */
+		int64_t tv_answer_until;
 		void HandleStateChange();
 		void ReplyDeckStatus(unsigned char destination);
 		int wakeFd;	// eventfd the CEC thread waits on beside the device
 		void Wake();
-		/* guards standby, tv_off, active_source, other_source and tv_slept,
-		   which the CEC thread shares with the caller's thread, what other
-		   threads hand to the CEC thread, and logicalAddress, which only the
-		   CEC thread writes while it runs and other threads read to send */
+		/* guards standby, tv_off, active_source, other_source, tv_slept and
+		   tv_answer_until, which the CEC thread shares with the caller's
+		   thread, what other threads hand to the CEC thread, and
+		   logicalAddress, which only the CEC thread writes while it runs
+		   and other threads read to send */
 		OpenThreads::Mutex state_lock;
 		bool reconfigure;	// a new mode waits for the CEC thread
 		unsigned char requested_type;	// that mode

@@ -28,6 +28,7 @@
 #include <utime.h>
 #include <errno.h>
 #include <ctype.h>
+#include <time.h>
 
 #include <array>
 #include <cstring>
@@ -51,6 +52,11 @@
 
 #define EPOLL_WAIT_TIMEOUT (-1)
 #define EPOLL_MAX_EVENTS (1)
+
+/* How long after the box sent the television to standby a report of its power
+   state counts as the answer to the query sent with it. The time leaves room
+   for a television busy going to standby; a report after it tells of a change. */
+#define TV_ANSWER_MS 5000
 
 #define hal_debug(args...) _hal_debug(HAL_DEBUG_INIT, this, args)
 #define hal_info(args...) _hal_info(HAL_DEBUG_INIT, this, args)
@@ -77,6 +83,14 @@
 #define RC_DEVICE "/dev/input/event1"
 #endif
 
+// milliseconds of the monotonic clock, which setting the time does not move
+static int64_t monotonic_ms()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 hdmi_cec *hdmi_cec::hdmi_cec_instance = NULL;
 
 //hack to get an instance before first call
@@ -97,6 +111,7 @@ hdmi_cec::hdmi_cec()
 	active_source = false;
 	other_source = false;
 	tv_slept = false;
+	tv_answer_until = 0;
 	event_callback = NULL;
 	deviceType = CEC_LOG_ADDR_TYPE_UNREGISTERED;
 	audio_destination = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
@@ -601,8 +616,14 @@ void hdmi_cec::SetCECState(bool state)
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		standby = state;
 		shows_other = other_source;
+		// the television's answer to the query below tells whether it went
 		if (standby_cec_activ && state && !other_source)
+		{
 			tv_slept = true;
+			tv_answer_until = monotonic_ms() + TV_ANSWER_MS;
+		}
+		else if (!state)
+			tv_answer_until = 0;
 		/* The CEC thread announces the waking box (HandleRequests), as it
 		   alone claims and reads the address while it runs; going to
 		   standby withdraws an announcement not made yet. */
@@ -868,11 +889,13 @@ bool hdmi_cec::Start()
 	/* Nothing an earlier thread left behind: a mode handed to it, or a
 	   wake-up it did not read before it ended, would claim that mode again
 	   after the one this start opened the device for. The new thread
-	   announces the box itself as it starts. */
+	   announces the box itself as it starts, and a power report the
+	   television owed before is not waited for. */
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		reconfigure = false;
 		announce = false;
+		tv_answer_until = 0;
 	}
 	uint64_t count;
 	if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
@@ -1113,6 +1136,22 @@ void hdmi_cec::Receive(int what)
 					{
 						OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 						tv_off = !on;
+						/* Reports in the time after the box sent the
+						   television to standby answer the query sent
+						   with it: the latest tells whether it went. A
+						   later report tells of a change: one that it is
+						   on, while the box is awake, says that it came on
+						   again; while the box sleeps the note is kept, as
+						   a television that comes on may say so before it
+						   asks for the source, which wakes the box. */
+						if (tv_answer_until && monotonic_ms() < tv_answer_until)
+							tv_slept = !on;
+						else
+						{
+							tv_answer_until = 0;
+							if (on && !standby)
+								tv_slept = false;
+						}
 					}
 					break;
 				}

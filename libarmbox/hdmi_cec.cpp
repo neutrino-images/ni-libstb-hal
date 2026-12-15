@@ -1121,13 +1121,13 @@ void hdmi_cec::Receive(int what)
 				const bool audio = AudioResult(cec_msg_destination(&msg), msg.sequence, msg.tx_status);
 				if (!(msg.tx_status & CEC_TX_STATUS_OK))
 				{
-					const char *what = msg.len > 1 ? ToString((cec_opcode)msg.msg[1]) : "poll";
+					const char *opcode = msg.len > 1 ? ToString((cec_opcode)msg.msg[1]) : "poll";
 					if (audio)
 						hal_debug(RED "[CEC] transmit '%s' to %X failed (status 0x%02X, nack %u)\n" NORMAL,
-							what, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
+							opcode, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
 					else
 						hal_info(RED "[CEC] transmit '%s' to %X failed (status 0x%02X, nack %u)\n" NORMAL,
-							what, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
+							opcode, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
 				}
 				return;
 			}
@@ -1312,7 +1312,7 @@ void hdmi_cec::Receive(int what)
 					{
 						if (keypressed)
 						{
-							bool asleep, announce;
+							bool asleep, show_again;
 							{
 								OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 								asleep = standby;
@@ -1323,11 +1323,11 @@ void hdmi_cec::Receive(int what)
 									tv_off = false;
 									tv_slept = false;
 								}
-								announce = tv_on && active_source;
+								show_again = tv_on && active_source;
 							}
 							if (asleep)
 								Notify(VIDEO_HDMI_CEC_EVENT_POWER);
-							else if (announce)
+							else if (show_again)
 								SendActiveSource();
 						}
 					}

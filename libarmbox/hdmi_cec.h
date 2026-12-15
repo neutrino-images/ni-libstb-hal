@@ -82,6 +82,7 @@ class hdmi_cec : public OpenThreads::Thread
 		bool tv_off;
 		bool active_source;
 		bool other_source;	// another device is known to be the active source
+		bool tv_slept;	// the television went to standby and was not seen on since
 		void HandleStateChange();
 		void ReplyDeckStatus(unsigned char destination);
 		int wakeFd;	// eventfd the CEC thread waits on beside the device

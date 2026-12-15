@@ -95,6 +95,7 @@ hdmi_cec::hdmi_cec()
 	tv_off = true;
 	active_source = false;
 	other_source = false;
+	tv_slept = false;
 	event_callback = NULL;
 	deviceType = CEC_LOG_ADDR_TYPE_UNREGISTERED;
 	audio_destination = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
@@ -418,6 +419,8 @@ void hdmi_cec::SourceChange(const unsigned char *path, const char *what)
 	if (physicalAddress[0] == 0xff && physicalAddress[1] == 0xff)
 		return; // the box has no address on the bus, so nothing is about it
 
+	tv_slept = false; // switching inputs, the television is on
+
 	if (path[0] == physicalAddress[0] && path[1] == physicalAddress[1])
 	{
 		hal_info(GREEN "[CEC] %s %02X%02X: switched to the box\n" NORMAL, what, path[0], path[1]);
@@ -530,6 +533,8 @@ void hdmi_cec::SetCECState(bool state)
 		hal_info(GREEN "[CEC] the television shows another source, leaving it on\n" NORMAL);
 	else if ((standby_cec_activ) && state)
 	{
+		tv_slept = true;
+
 		message.initiator = logicalAddress;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
 		message.data[0] = CEC_MSG_STANDBY;
@@ -594,6 +599,7 @@ void hdmi_cec::ViewOn()
 
 	active_source = true;
 	other_source = false;
+	tv_slept = false;
 	SendActiveSource();
 
 	message.initiator = logicalAddress;
@@ -915,11 +921,20 @@ void hdmi_cec::Receive(int what)
 			{
 				case CEC_OPCODE_REQUEST_ACTIVE_SOURCE:
 				{
-					// asleep but still the source the television shows: wake (from neutrino-tangos evo)
-					if (standby && active_source)
-						Notify(VIDEO_HDMI_CEC_EVENT_WAKEUP);
-					if (!standby || active_source)
+					/* Asleep, the box claims no source; whether it wakes is
+					   the receiver's to decide. It is told when the
+					   television asks after it went to standby, as it does
+					   when it comes on, and the box is the source it showed
+					   last: any device may ask to learn the source, and a
+					   television that stayed on asks as well. */
+					const bool from_tv = (rxmessage.initiator == CEC_LOG_ADDR_TV);
+					const bool wake = standby && from_tv && tv_slept && active_source;
+					if (from_tv)
+						tv_slept = false;
+					if (!standby)
 						SendActiveSource();
+					else if (wake)
+						Notify(VIDEO_HDMI_CEC_EVENT_WAKEUP);
 					break;
 				}
 				case CEC_OPCODE_GIVE_DECK_STATUS:
@@ -989,6 +1004,7 @@ void hdmi_cec::Receive(int what)
 					if (rxmessage.initiator == CEC_OP_PRIM_DEVTYPE_TV)
 					{
 						tv_off = true;
+						tv_slept = true;
 						if (!standby)
 							Notify(VIDEO_HDMI_CEC_EVENT_SLEEP);
 					}

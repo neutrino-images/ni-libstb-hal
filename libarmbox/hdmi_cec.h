@@ -113,7 +113,7 @@ class hdmi_cec : public OpenThreads::Thread
 		void (*event_callback)(int);
 		void SendActiveSource();
 		void Notify(VIDEO_HDMI_CEC_EVENT event);
-		void SourceChange(const unsigned char *path, const char *what);
+		void SourceChange(const unsigned char *path, const char *what, bool route);
 	protected:
 		/* set and cleared on the caller's thread, read by the CEC thread
 		   while it runs */

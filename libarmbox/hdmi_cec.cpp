@@ -445,14 +445,39 @@ void hdmi_cec::Notify(VIDEO_HDMI_CEC_EVENT event)
 		event_callback((int)event);
 }
 
+/* Whether the device at physical address a lies on the way from the
+   television to the device at b, as a receiver between them: b's address
+   goes on where a's ends. The television itself, 0.0.0.0, does not count: a
+   route to it is its own source. */
+static bool OnPathTo(unsigned int a, unsigned int b)
+{
+	unsigned int mask = 0xf000;
+
+	if (a == 0 || a == b)
+		return false;
+	while (a & ~mask & 0xffff)
+		mask = mask >> 4 | 0xf000;
+	return (b & mask) == a;
+}
+
 /* The television switched its input (active source, stream path or routing
-   change, from neutrino-tangos evo): to the box wakes it, away from it, while
-   it was the source, may put it to sleep. The receiver of the event decides by
-   its settings. */
-void hdmi_cec::SourceChange(const unsigned char *path, const char *what)
+   change): to the box wakes it, away from it, while
+   it was the source, may put it to sleep. A stream path or routing change
+   (route) to a device on the way to the box, a receiver the box is connected
+   through, decides neither: that device shows its own input, which may be the
+   box, so the box keeps its state until a switch names the box or another
+   device. An active source there is that device's own source. The receiver
+   of the event decides by its settings. */
+void hdmi_cec::SourceChange(const unsigned char *path, const char *what, bool route)
 {
 	if (physicalAddress[0] == 0xff && physicalAddress[1] == 0xff)
 		return; // the box has no address on the bus, so nothing is about it
+
+	if (route && OnPathTo(path[0] << 8 | path[1], physicalAddress[0] << 8 | physicalAddress[1]))
+	{
+		hal_info(GREEN "[CEC] %s %02X%02X: switched to a device on the way to the box (%02X%02X)\n" NORMAL, what, path[0], path[1], physicalAddress[0], physicalAddress[1]);
+		return;
+	}
 
 	const bool to_box = (path[0] == physicalAddress[0] && path[1] == physicalAddress[1]);
 	bool wake, sleep;
@@ -1090,13 +1115,14 @@ void hdmi_cec::Receive(int what)
 				case CEC_OPCODE_SET_STREAM_PATH:
 				{
 					if (rxmessage.length >= 3)
-						SourceChange(&rxmessage.data[1], ToString((cec_opcode)rxmessage.opcode));
+						SourceChange(&rxmessage.data[1], ToString((cec_opcode)rxmessage.opcode),
+							rxmessage.opcode == CEC_OPCODE_SET_STREAM_PATH);
 					break;
 				}
 				case CEC_OPCODE_ROUTING_CHANGE:
 				{
 					if (rxmessage.length >= 5)
-						SourceChange(&rxmessage.data[3], ToString((cec_opcode)rxmessage.opcode));
+						SourceChange(&rxmessage.data[3], ToString((cec_opcode)rxmessage.opcode), true);
 					break;
 				}
 				case CEC_OPCODE_REPORT_AUDIO_STATUS:

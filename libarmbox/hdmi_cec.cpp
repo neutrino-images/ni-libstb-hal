@@ -820,6 +820,17 @@ bool hdmi_cec::Start()
 		return false;
 	}
 
+	/* Nothing an earlier thread left behind: a mode handed to it, or a
+	   wake-up it did not read before it ended, would claim that mode again
+	   after the one this start opened the device for. */
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		reconfigure = false;
+	}
+	uint64_t count;
+	if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
+		hal_info(RED "[CEC] %s: clearing the wake-up failed (%m)\n" NORMAL, __func__);
+
 	running = true;
 	OpenThreads::Thread::setSchedulePriority(THREAD_PRIORITY_MIN);
 	if (OpenThreads::Thread::start() != 0)
@@ -832,7 +843,8 @@ bool hdmi_cec::Start()
 
 /* The thread ends on its own and is not cancelled: cancelled, it could stop
    inside the event callback or a log line while holding their locks, which
-   would then stay taken. The device is closed once the thread has ended. */
+   would then stay taken. The device is closed once the thread has ended; a
+   thread that could not be waited for may still read it, so it stays open. */
 bool hdmi_cec::Stop()
 {
 	if (!running)
@@ -840,7 +852,11 @@ bool hdmi_cec::Stop()
 
 	running = false;
 	Wake();
-	bool joined = (OpenThreads::Thread::join() == 0);
+	if (OpenThreads::Thread::join() != 0)
+	{
+		hal_info(RED "[CEC] %s: waiting for the CEC thread failed\n" NORMAL, __func__);
+		return false;
+	}
 
 	if (hdmiFd >= 0)
 	{
@@ -848,7 +864,7 @@ bool hdmi_cec::Stop()
 		hdmiFd = -1;
 	}
 
-	return joined;
+	return true;
 }
 
 void hdmi_cec::Wake()

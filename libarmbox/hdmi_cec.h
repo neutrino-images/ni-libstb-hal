@@ -24,6 +24,8 @@
 #include <OpenThreads/Condition>
 #include <OpenThreads/Mutex>
 
+#include <atomic>
+
 #include "video_lib.h"
 
 struct cec_message
@@ -104,7 +106,9 @@ class hdmi_cec : public OpenThreads::Thread
 		void Notify(VIDEO_HDMI_CEC_EVENT event);
 		void SourceChange(const unsigned char *path, const char *what);
 	protected:
-		bool running;
+		/* set and cleared on the caller's thread, read by the CEC thread
+		   while it runs */
+		std::atomic<bool> running;
 	public:
 		~hdmi_cec();
 		static hdmi_cec *getInstance();
@@ -123,6 +127,9 @@ class hdmi_cec : public OpenThreads::Thread
 		bool isMuted() { return muted; };
 		int GetAudioDestination() { return (int)audio_destination; }
 		void SetAudioDestination(int audio_dest);
+		/* The callback runs on the CEC thread. It hands the event on and
+		   does not change the CEC mode: Stop() cannot wait for the thread
+		   it runs on. */
 		void SetEventCallback(void (*callback)(int)) { event_callback = callback; }
 		bool EventCurrent(int event);
 };

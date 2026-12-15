@@ -735,8 +735,9 @@ static int sac_crypt(uint8_t *dst, const uint8_t *src, unsigned int len, const u
 #if x_debug
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 #endif
-	/* what is sent is padded to whole blocks; a short tail of what came
-	 * in is copied as it is and fails the check of its signature */
+	/* only whole blocks go through CBC: what is sent is padded to them,
+	 * and a message that came in with a tail is refused before this; a
+	 * tail would be copied as it is */
 	if (blocks < len && dst != src)
 		memmove(&dst[blocks], &src[blocks], len - blocks);
 
@@ -1374,6 +1375,14 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_data_req(eDVBCISlot *ts
 
 	if (len < 10)
 		return false;
+
+	/* the module pads what it signs and encrypts to whole blocks, as we
+	 * do: a message with a tail does not follow that format */
+	if ((len - 8) % 16)
+	{
+		fprintf(stderr, "SAC message of %u bytes ends in a partial block\n", len);
+		return false;
+	}
 
 	memcpy(tmp, data, 8);
 	sac_crypt(&tmp[8], &data[8], len - 8, cc_data->sek, SAC_DECRYPT);

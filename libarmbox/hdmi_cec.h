@@ -83,6 +83,8 @@ class hdmi_cec : public OpenThreads::Thread
 		bool other_source;	// another device is known to be the active source
 		void HandleStateChange();
 		void ReplyDeckStatus(unsigned char destination);
+		int wakeFd;	// eventfd the CEC thread waits on beside the device
+		void Wake();
 		unsigned char audio_destination;
 		void (*event_callback)(int);
 		void SendActiveSource();

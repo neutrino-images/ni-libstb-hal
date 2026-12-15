@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -82,7 +83,9 @@ hdmi_cec *CEC = hdmi_cec::getInstance();
 hdmi_cec::hdmi_cec()
 {
 	standby_cec_activ = autoview_cec_activ = standby = muted = false;
+	running = false;
 	hdmiFd = -1;
+	wakeFd = -1;
 	volume = 0;
 	fallback = false;
 	tv_off = true;
@@ -99,6 +102,11 @@ hdmi_cec::~hdmi_cec()
 	{
 		close(hdmiFd);
 		hdmiFd = -1;
+	}
+	if (wakeFd >= 0)
+	{
+		close(wakeFd);
+		wakeFd = -1;
 	}
 }
 
@@ -682,19 +690,35 @@ bool hdmi_cec::Start()
 	if (hdmiFd == -1)
 		return false;
 
+	if (wakeFd < 0)
+		wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (wakeFd < 0)
+	{
+		hal_info(RED "[CEC] %s: eventfd failed (%m)\n" NORMAL, __func__);
+		return false;
+	}
+
 	running = true;
 	OpenThreads::Thread::setSchedulePriority(THREAD_PRIORITY_MIN);
-	return (OpenThreads::Thread::start() == 0);
+	if (OpenThreads::Thread::start() != 0)
+	{
+		running = false;
+		return false;
+	}
+	return true;
 }
 
+/* The thread ends on its own and is not cancelled: cancelled, it could stop
+   inside the event callback or a log line while holding their locks, which
+   would then stay taken. The device is closed once the thread has ended. */
 bool hdmi_cec::Stop()
 {
 	if (!running)
 		return false;
 
 	running = false;
-
-	OpenThreads::Thread::cancel();
+	Wake();
+	bool joined = (OpenThreads::Thread::join() == 0);
 
 	if (hdmiFd >= 0)
 	{
@@ -702,20 +726,31 @@ bool hdmi_cec::Stop()
 		hdmiFd = -1;
 	}
 
-	return (OpenThreads::Thread::join() == 0);
+	return joined;
+}
+
+void hdmi_cec::Wake()
+{
+	uint64_t one = 1;
+	if (wakeFd >= 0 && ::write(wakeFd, &one, sizeof(one)) < 0)
+		hal_info(RED "[CEC] %s: waking the CEC thread failed (%m)\n" NORMAL, __func__);
 }
 
 void hdmi_cec::run()
 {
-	OpenThreads::Thread::setCancelModeAsynchronous();
 	int n;
-	int epollfd = epoll_create1(0);
+	int epollfd = epoll_create1(EPOLL_CLOEXEC);
 	struct epoll_event event;
 	event.data.fd = hdmiFd;
 	// EPOLLPRI: the kernel's state changes (address) on /dev/cec0
 	event.events = fallback ? (EPOLLIN | EPOLLPRI) : EPOLLIN;
 
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, hdmiFd, &event);
+
+	// Stop() wakes it here
+	event.data.fd = wakeFd;
+	event.events = EPOLLIN;
+	epoll_ctl(epollfd, EPOLL_CTL_ADD, wakeFd, &event);
 
 	std::array<struct epoll_event, EPOLL_MAX_EVENTS> events;
 
@@ -728,12 +763,20 @@ void hdmi_cec::run()
 		n = epoll_wait(epollfd, events.data(), EPOLL_MAX_EVENTS, EPOLL_WAIT_TIMEOUT);
 		for (int i = 0; i < n; ++i)
 		{
+			if (events[i].data.fd == wakeFd)
+			{
+				uint64_t count;
+				if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
+					hal_info(RED "[CEC] %s: reading the wake-up failed (%m)\n" NORMAL, __func__);
+				continue;
+			}
 			if (events[i].events & EPOLLPRI)
 				HandleStateChange();
 			if (events[i].events & EPOLLIN)
 				Receive(events[i].events);
 		}
 	}
+	close(epollfd);
 }
 
 void hdmi_cec::Receive(int what)

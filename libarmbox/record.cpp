@@ -26,6 +26,7 @@
 #include <cstring>
 
 #include <pthread.h>
+#include <time.h>
 #include <aio.h>
 #include <time.h>
 
@@ -90,8 +91,21 @@ struct record_tap
 };
 
 static pthread_mutex_t tap_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t tap_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t tap_cond;		/* set up by tap_init() */
+static pthread_once_t tap_once = PTHREAD_ONCE_INIT;
 static std::map<int, record_tap *> taps;
+
+/* A recording waits for tap data until a deadline. On CLOCK_REALTIME a
+ * clock set back while nothing arrives would stretch that wait by the
+ * step, and Stop() waits for the recording; CLOCK_MONOTONIC is never set. */
+static void tap_init(void)
+{
+	pthread_condattr_t attr;
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&tap_cond, &attr);
+	pthread_condattr_destroy(&attr);
+}
 
 /* with tap_mutex held */
 static void feed_put(record_feed *f, const uint8_t *pkt)
@@ -313,7 +327,7 @@ ssize_t cRecord::ReadSource(unsigned char *buf, int len, int timeout)
 	if (!feed->fill && !feed->overflow && !feed->error)
 	{
 		struct timespec until;
-		clock_gettime(CLOCK_REALTIME, &until);
+		clock_gettime(CLOCK_MONOTONIC, &until);
 		until.tv_nsec += (long)timeout * 1000000L;
 		until.tv_sec += until.tv_nsec / 1000000000L;
 		until.tv_nsec %= 1000000000L;
@@ -378,6 +392,7 @@ bool cRecord::Start(int fd, unsigned short vpid, unsigned short *apids, int nump
 
 	if (RECORD_SHARED_TAP)
 	{
+		pthread_once(&tap_once, tap_init);
 		int device = cDemux::GetSource(dmx_num);
 		printf("[record] cRecord::Start: diag: shared tap on demux%d\n", device);
 		pthread_mutex_lock(&tap_mutex);

@@ -759,6 +759,18 @@ static int32_t isHlsInput(const AVFormatContext *ctx)
 	return (strstr(ctx->iformat->name, "hls") != NULL) || (strstr(ctx->iformat->name, "applehttp") != NULL);
 }
 
+/* Whether one of the streams before the n-th already has this id. */
+static int32_t streamIdUsed(const AVFormatContext *ctx, uint32_t n, int id)
+{
+	uint32_t j;
+	for (j = 0; j < n; j++)
+	{
+		if (ctx->streams[j]->id == id)
+			return 1;
+	}
+	return 0;
+}
+
 static int hls_ad_debug_enabled(void)
 {
 	static int initialized = 0;
@@ -3767,22 +3779,19 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 			{
 				stream->id = n;
 			}
-			else
+			/* Packets are routed to tracks by stream id. hls.c sets the id to the
+			 * playlist index, so audio and video of one muxed TS variant share it
+			 * and audio packets would be fed to the video track. Make it unique,
+			 * the number given to a stream without an id included. A new id lies
+			 * above the 13 bits of a TS PID and within the 16 bits the track
+			 * lists of the playback API carry. */
+			if (streamIdUsed(avContext, n, stream->id))
 			{
-				/* Packets are routed to tracks by stream id. hls.c sets the id to the
-				 * playlist index, so audio and video of one muxed TS variant share it
-				 * and audio packets would be fed to the video track. Make it unique. */
-				uint32_t j;
-				for (j = 0; j < n; j++)
-				{
-					if (avContext->streams[j]->id == stream->id)
-					{
-						ffmpeg_printf(1, "stream %u: id %d already used by stream %u, using 0x%x\n",
-						              n, stream->id, j, 0x10000 + n);
-						stream->id = 0x10000 + n;
-						break;
-					}
-				}
+				int id = 0x2000 + (int)n;
+				while (streamIdUsed(avContext, n, id))
+					id++;
+				ffmpeg_printf(1, "stream %u: id %d already used, using 0x%x\n", n, stream->id, id);
+				stream->id = id;
 			}
 
 			/* some values in track are unset and therefor copyTrack segfaults.

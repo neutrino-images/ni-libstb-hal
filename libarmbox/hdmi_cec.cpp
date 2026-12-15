@@ -36,6 +36,8 @@
 
 #include <linux/input.h>
 
+#include <OpenThreads/ScopedLock>
+
 #include "linux-uapi-cec.h"
 #include "hdmi_cec.h"
 #include "hdmi_cec_types.h"
@@ -86,6 +88,8 @@ hdmi_cec::hdmi_cec()
 	running = false;
 	hdmiFd = -1;
 	wakeFd = -1;
+	reconfigure = false;
+	requested_type = CEC_LOG_ADDR_TYPE_UNREGISTERED;
 	volume = 0;
 	fallback = false;
 	tv_off = true;
@@ -122,20 +126,32 @@ hdmi_cec *hdmi_cec::getInstance()
 
 bool hdmi_cec::SetCECMode(VIDEO_HDMI_CEC_MODE _deviceType)
 {
-	physicalAddress[0] = 0x10;
-	physicalAddress[1] = 0x00;
-	logicalAddress = 1;
-
 	if (_deviceType == VIDEO_HDMI_CEC_MODE_OFF)
 	{
 		Stop();
 		hal_info(GREEN "[CEC] switch off %s\n" NORMAL, __func__);
 		return false;
 	}
-	else
-		deviceType = _deviceType;
 
 	hal_info(GREEN "[CEC] switch on %s\n" NORMAL, __func__);
+
+	/* A running thread takes the new mode itself (Reconfigure): while it runs
+	   it alone writes the address, and the caller does not wait for the bus. */
+	if (running)
+	{
+		{
+			OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+			requested_type = _deviceType;
+			reconfigure = true;
+		}
+		Wake();
+		return true;
+	}
+
+	physicalAddress[0] = 0x10;
+	physicalAddress[1] = 0x00;
+	logicalAddress = 1;
+	deviceType = _deviceType;
 
 #if BOXMODEL_VUPLUS_ALL || BOXMODEL_HISILICON
 	if (hdmiFd == -1)
@@ -160,69 +176,8 @@ bool hdmi_cec::SetCECMode(VIDEO_HDMI_CEC_MODE _deviceType)
 #endif
 
 			__u32 monitor = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
-			struct cec_caps caps = {};
 
-			if (ioctl(hdmiFd, CEC_ADAP_G_CAPS, &caps) < 0)
-				hal_info(RED "[CEC] %s: get caps failed (%m)\n" NORMAL, __func__);
-
-			if (caps.capabilities & CEC_CAP_LOG_ADDRS)
-			{
-				struct cec_log_addrs laddrs = {};
-
-				if (ioctl(hdmiFd, CEC_ADAP_S_LOG_ADDRS, &laddrs) < 0)
-					hal_info(RED "[CEC] %s: reset log addr failed (%m)\n" NORMAL, __func__);
-
-				memset(&laddrs, 0, sizeof(laddrs));
-
-				/*
-				 * NOTE: cec_version, osd_name and deviceType should be made configurable,
-				 * CEC_ADAP_S_LOG_ADDRS delayed till the desired values are available
-				 * (saves us some startup speed as well, polling for a free logical address
-				 * takes some time)
-				 */
-				laddrs.cec_version = CEC_OP_CEC_VERSION_2_0;
-				hw_caps_t *_caps = get_hwcaps();
-				strcpy(laddrs.osd_name, _caps->boxname);
-				laddrs.vendor_id = CEC_VENDOR_ID_NONE;
-
-				switch (deviceType)
-				{
-					case CEC_LOG_ADDR_TV:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_TV;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_TV;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_TV;
-						break;
-					case CEC_LOG_ADDR_RECORD_1:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_RECORD;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_RECORD;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_RECORD;
-						break;
-					case CEC_LOG_ADDR_TUNER_1:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_TUNER;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_TUNER;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_TUNER;
-						break;
-					case CEC_LOG_ADDR_PLAYBACK_1:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_PLAYBACK;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
-						break;
-					case CEC_LOG_ADDR_AUDIOSYSTEM:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_AUDIOSYSTEM;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
-						break;
-					default:
-						laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_UNREGISTERED;
-						laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_SWITCH;
-						laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_SWITCH;
-						break;
-				}
-				laddrs.num_log_addrs++;
-
-				if (ioctl(hdmiFd, CEC_ADAP_S_LOG_ADDRS, &laddrs) < 0)
-					hal_info(RED "[CEC] %s: et log addr failed (%m)\n" NORMAL, __func__);
-			}
+			ClaimLogicalAddress();
 
 			if (ioctl(hdmiFd, CEC_S_MODE, &monitor) < 0)
 				hal_info(RED "[CEC] %s: monitor failed (%m)\n" NORMAL, __func__);
@@ -247,6 +202,109 @@ bool hdmi_cec::SetCECMode(VIDEO_HDMI_CEC_MODE _deviceType)
 
 	}
 	return false;
+}
+
+/* Claims the logical address for deviceType on /dev/cec0, in blocking mode,
+   so the call returns once the kernel has polled the bus for a free address:
+   on a descriptor in non-blocking mode the claim would only begin, and a
+   message sent before it ends would go out without an address. */
+void hdmi_cec::ClaimLogicalAddress()
+{
+	struct cec_caps caps = {};
+
+	if (ioctl(hdmiFd, CEC_ADAP_G_CAPS, &caps) < 0)
+		hal_info(RED "[CEC] %s: get caps failed (%m)\n" NORMAL, __func__);
+
+	if (!(caps.capabilities & CEC_CAP_LOG_ADDRS))
+		return;
+
+	int flags = fcntl(hdmiFd, F_GETFL);
+	if (flags >= 0 && (flags & O_NONBLOCK))
+		fcntl(hdmiFd, F_SETFL, flags & ~O_NONBLOCK);
+
+	struct cec_log_addrs laddrs = {};
+
+	if (ioctl(hdmiFd, CEC_ADAP_S_LOG_ADDRS, &laddrs) < 0)
+		hal_info(RED "[CEC] %s: reset log addr failed (%m)\n" NORMAL, __func__);
+
+	memset(&laddrs, 0, sizeof(laddrs));
+
+	/*
+	 * NOTE: cec_version, osd_name and deviceType should be made configurable,
+	 * CEC_ADAP_S_LOG_ADDRS delayed till the desired values are available
+	 * (saves us some startup speed as well, polling for a free logical address
+	 * takes some time)
+	 */
+	laddrs.cec_version = CEC_OP_CEC_VERSION_2_0;
+	hw_caps_t *_caps = get_hwcaps();
+	strcpy(laddrs.osd_name, _caps->boxname);
+	laddrs.vendor_id = CEC_VENDOR_ID_NONE;
+
+	switch (deviceType)
+	{
+		case CEC_LOG_ADDR_TV:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_TV;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_TV;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_TV;
+			break;
+		case CEC_LOG_ADDR_RECORD_1:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_RECORD;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_RECORD;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_RECORD;
+			break;
+		case CEC_LOG_ADDR_TUNER_1:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_TUNER;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_TUNER;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_TUNER;
+			break;
+		case CEC_LOG_ADDR_PLAYBACK_1:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_PLAYBACK;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
+			break;
+		case CEC_LOG_ADDR_AUDIOSYSTEM:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_AUDIOSYSTEM;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_AUDIOSYSTEM;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
+			break;
+		default:
+			laddrs.log_addr_type[laddrs.num_log_addrs] = CEC_LOG_ADDR_TYPE_UNREGISTERED;
+			laddrs.all_device_types[laddrs.num_log_addrs] = CEC_OP_ALL_DEVTYPE_SWITCH;
+			laddrs.primary_device_type[laddrs.num_log_addrs] = CEC_OP_PRIM_DEVTYPE_SWITCH;
+			break;
+	}
+	laddrs.num_log_addrs++;
+
+	if (ioctl(hdmiFd, CEC_ADAP_S_LOG_ADDRS, &laddrs) < 0)
+		hal_info(RED "[CEC] %s: set log addr failed (%m)\n" NORMAL, __func__);
+
+	if (flags >= 0 && (flags & O_NONBLOCK))
+		fcntl(hdmiFd, F_SETFL, flags);
+}
+
+/* A new mode that SetCECMode() handed over while the thread runs. On /dev/cec0
+   the logical address is claimed anew for it, since the kernel keeps the type
+   claimed when the device was opened; the address is read again either way,
+   and with view on an awake box announces itself. */
+void hdmi_cec::Reconfigure()
+{
+	unsigned char type;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (!reconfigure)
+			return;
+		reconfigure = false;
+		type = requested_type;
+	}
+
+	if (fallback && type != deviceType)
+	{
+		deviceType = type;
+		ClaimLogicalAddress();
+	}
+	GetCECAddressInfo();
+	if (autoview_cec_activ && !standby)
+		ViewOn();
 }
 
 void hdmi_cec::GetCECAddressInfo()
@@ -483,10 +541,38 @@ void hdmi_cec::SetCECState(bool state)
 	}
 
 	if ((autoview_cec_activ) && !state)
+		ViewOn();
+}
+
+/* Turns the television on to the box and announces the box as its source.
+   It leaves the box's own state alone: only SetCECState() changes that, on
+   behalf of cVideo::Standby(). */
+void hdmi_cec::ViewOn()
+{
+	struct cec_message message;
+
+	message.initiator = logicalAddress;
+	message.destination = CEC_OP_PRIM_DEVTYPE_TV;
+	message.data[0] = CEC_MSG_GET_CEC_VERSION;
+	message.length = 1;
+	SendCECMessage(message);
+
+	message.initiator = logicalAddress;
+	message.destination = CEC_OP_PRIM_DEVTYPE_TV;
+	message.data[0] = CEC_MSG_GIVE_DEVICE_POWER_STATUS;
+	message.length = 1;
+	SendCECMessage(message);
+
+#if BOXMODEL_VUPLUS_ALL || BOXMODEL_HISILICON
+	int cnt = 0;
+
+	while (tv_off && (cnt < 5))
 	{
+#endif
+
 		message.initiator = logicalAddress;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
-		message.data[0] = CEC_MSG_GET_CEC_VERSION;
+		message.data[0] = CEC_MSG_IMAGE_VIEW_ON;
 		message.length = 1;
 		SendCECMessage(message);
 
@@ -497,52 +583,31 @@ void hdmi_cec::SetCECState(bool state)
 		SendCECMessage(message);
 
 #if BOXMODEL_VUPLUS_ALL || BOXMODEL_HISILICON
-		int cnt = 0;
-
-		while (tv_off && (cnt < 5))
-		{
-#endif
-
-			message.initiator = logicalAddress;
-			message.destination = CEC_OP_PRIM_DEVTYPE_TV;
-			message.data[0] = CEC_MSG_IMAGE_VIEW_ON;
-			message.length = 1;
-			SendCECMessage(message);
-
-			message.initiator = logicalAddress;
-			message.destination = CEC_OP_PRIM_DEVTYPE_TV;
-			message.data[0] = CEC_MSG_GIVE_DEVICE_POWER_STATUS;
-			message.length = 1;
-			SendCECMessage(message);
-
-#if BOXMODEL_VUPLUS_ALL || BOXMODEL_HISILICON
-			cnt++;
-		}
-#endif
-
-		GetCECAddressInfo();
-
-		active_source = true;
-		other_source = false;
-		SendActiveSource();
-
-		message.initiator = logicalAddress;
-		message.destination = CEC_LOG_ADDR_BROADCAST;
-		message.data[0] = CEC_OPCODE_SET_OSD_NAME;
-		message.data[1] = 0x6e; //n
-		message.data[2] = 0x65; //e
-		message.data[3] = 0x75; //u
-		message.data[4] = 0x74; //t
-		message.data[5] = 0x72; //r
-		message.data[6] = 0x69; //i
-		message.data[7] = 0x6e; //n
-		message.data[8] = 0x6f; //o
-		message.length = 9;
-		SendCECMessage(message);
-
-		request_audio_status();
+		cnt++;
 	}
+#endif
 
+	GetCECAddressInfo();
+
+	active_source = true;
+	other_source = false;
+	SendActiveSource();
+
+	message.initiator = logicalAddress;
+	message.destination = CEC_LOG_ADDR_BROADCAST;
+	message.data[0] = CEC_OPCODE_SET_OSD_NAME;
+	message.data[1] = 0x6e; //n
+	message.data[2] = 0x65; //e
+	message.data[3] = 0x75; //u
+	message.data[4] = 0x74; //t
+	message.data[5] = 0x72; //r
+	message.data[6] = 0x69; //i
+	message.data[7] = 0x6e; //n
+	message.data[8] = 0x6f; //o
+	message.length = 9;
+	SendCECMessage(message);
+
+	request_audio_status();
 }
 
 long hdmi_cec::translateKey(unsigned char code)
@@ -747,7 +812,7 @@ void hdmi_cec::run()
 
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, hdmiFd, &event);
 
-	// Stop() wakes it here
+	// Stop() and a new mode (SetCECMode) wake it here
 	event.data.fd = wakeFd;
 	event.events = EPOLLIN;
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, wakeFd, &event);
@@ -755,8 +820,8 @@ void hdmi_cec::run()
 	std::array<struct epoll_event, EPOLL_MAX_EVENTS> events;
 
 	GetCECAddressInfo();
-	if (autoview_cec_activ)
-		SetCECState(false);
+	if (autoview_cec_activ && !standby)
+		ViewOn();
 
 	while (running)
 	{
@@ -768,6 +833,8 @@ void hdmi_cec::run()
 				uint64_t count;
 				if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
 					hal_info(RED "[CEC] %s: reading the wake-up failed (%m)\n" NORMAL, __func__);
+				if (running)
+					Reconfigure();
 				continue;
 			}
 			if (events[i].events & EPOLLPRI)

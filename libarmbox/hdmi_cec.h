@@ -22,6 +22,7 @@
 
 #include <OpenThreads/Thread>
 #include <OpenThreads/Condition>
+#include <OpenThreads/Mutex>
 
 #include "video_lib.h"
 
@@ -85,6 +86,12 @@ class hdmi_cec : public OpenThreads::Thread
 		void ReplyDeckStatus(unsigned char destination);
 		int wakeFd;	// eventfd the CEC thread waits on beside the device
 		void Wake();
+		OpenThreads::Mutex state_lock;	// guards what other threads hand to the CEC thread
+		bool reconfigure;	// a new mode waits for the CEC thread
+		unsigned char requested_type;	// that mode
+		void ClaimLogicalAddress();
+		void Reconfigure();
+		void ViewOn();
 		unsigned char audio_destination;
 		void (*event_callback)(int);
 		void SendActiveSource();

@@ -1060,23 +1060,21 @@ void hdmi_cec::Receive(int what)
 					   television asks after it went to standby, as it does
 					   when it comes on, and the box is the source it showed
 					   last: any device may ask to learn the source, and a
-					   television that stayed on asks as well. */
+					   television that stayed on asks as well. Awake, it
+					   answers only as the source shown, after it announced
+					   itself or the television switched to it, as only the
+					   active source answers such a request: the answer
+					   makes the television switch to the box. */
 					const bool from_tv = (rxmessage.initiator == CEC_LOG_ADDR_TV);
-					bool asleep, wake;
+					bool answer, wake;
 					{
 						OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
-						asleep = standby;
 						wake = standby && from_tv && tv_slept && active_source;
 						if (from_tv)
 							tv_slept = false;
-						if (!standby)
-						{
-							// the answer makes the box the source shown
-							active_source = true;
-							other_source = false;
-						}
+						answer = !standby && active_source;
 					}
-					if (!asleep)
+					if (answer)
 						SendActiveSource();
 					else if (wake)
 						Notify(VIDEO_HDMI_CEC_EVENT_WAKEUP);

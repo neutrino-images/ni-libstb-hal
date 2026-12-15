@@ -50,7 +50,9 @@
  * recording on that device reads from it: a thread reads the tap, cuts
  * the stream into TS packets and hands each recording the packets of
  * its own PIDs, in a buffer of its own. A recording that leaves takes
- * nothing from the others; the tap is closed with the last one.
+ * nothing from the others; the tap is closed with the last one. A tap
+ * whose read fails ends all its recordings with that error and closes
+ * its demux at once, so the next recording on the device opens a new one.
  */
 #if BOXMODEL_VUPLUS_ARM
 #define RECORD_SHARED_TAP 1
@@ -78,7 +80,7 @@ struct record_feed
 struct record_tap
 {
 	int device;
-	cDemux *dmx;
+	cDemux *dmx;			/* NULL once the tap failed */
 	pthread_t thread;
 	bool running;
 	std::set<unsigned short> pids;	/* what the demux filters; only grows */
@@ -114,6 +116,24 @@ static void tap_deliver(record_tap *t, const uint8_t *pkt)
 			feed_put(*i, pkt);
 }
 
+/* with tap_mutex held: the tap failed with err. Its recordings get err
+ * from their next read and end as failed. The demux is closed and the
+ * tap leaves taps, so it neither holds the device nor takes in another
+ * recording; the last of its own recordings frees it. */
+static void tap_fail(record_tap *t, int err)
+{
+	for (std::vector<record_feed *>::iterator i = t->feeds.begin(); i != t->feeds.end(); ++i)
+		(*i)->error = err;
+	t->carry_len = 0;
+	std::map<int, record_tap *>::iterator it = taps.find(t->device);
+	if (it != taps.end() && it->second == t)
+		taps.erase(it);
+	t->dmx->Stop();
+	delete t->dmx;
+	t->dmx = NULL;
+	pthread_cond_broadcast(&tap_cond);
+}
+
 static void *tap_thread(void *c)
 {
 	record_tap *t = (record_tap *)c;
@@ -124,31 +144,34 @@ static void *tap_thread(void *c)
 	if (!buf)
 	{
 		pthread_mutex_lock(&tap_mutex);
-		for (std::vector<record_feed *>::iterator i = t->feeds.begin(); i != t->feeds.end(); ++i)
-			(*i)->error = ENOMEM;
-		pthread_cond_broadcast(&tap_cond);
+		tap_fail(t, ENOMEM);
 		pthread_mutex_unlock(&tap_mutex);
 		return NULL;
 	}
 	hal_info_c("RecordTap: demux%d: begin\n", t->device);
 	while (t->running)
 	{
+		/* Read() also fails without setting errno, e.g. when its fd is
+		 * gone or was opened anew, so a stale errno must not count */
+		errno = 0;
 		ssize_t s = t->dmx->Read(buf, len, 50);
 		int err = errno;
 		if (s <= 0)
 		{
 			if (s < 0 && err != EAGAIN)
 			{
+				if (!err)
+					err = EIO;
 				pthread_mutex_lock(&tap_mutex);
-				for (std::vector<record_feed *>::iterator i = t->feeds.begin(); i != t->feeds.end(); ++i)
+				if (err == EOVERFLOW)
 				{
-					if (err == EOVERFLOW)
+					for (std::vector<record_feed *>::iterator i = t->feeds.begin(); i != t->feeds.end(); ++i)
 						(*i)->overflow = true;
-					else
-						(*i)->error = err;
+					t->carry_len = 0;
+					pthread_cond_broadcast(&tap_cond);
 				}
-				t->carry_len = 0;
-				pthread_cond_broadcast(&tap_cond);
+				else
+					tap_fail(t, err);
 				pthread_mutex_unlock(&tap_mutex);
 				if (err != EOVERFLOW)
 				{
@@ -203,7 +226,7 @@ static void *tap_thread(void *c)
 /* with tap_mutex held */
 static void tap_add_pid(record_tap *t, unsigned short pid)
 {
-	if (t->pids.insert(pid).second)
+	if (t->dmx && t->pids.insert(pid).second)
 		t->dmx->addPid(pid);
 }
 
@@ -259,15 +282,21 @@ void cRecord::LeaveTap()
 	bool last = t->feeds.empty();
 	if (last)
 	{
-		taps.erase(t->device);
+		/* a failed tap has left taps already, maybe for a new one */
+		std::map<int, record_tap *>::iterator it = taps.find(t->device);
+		if (it != taps.end() && it->second == t)
+			taps.erase(it);
 		t->running = false;
 	}
 	pthread_mutex_unlock(&tap_mutex);
 	if (!last)
 		return;
 	pthread_join(t->thread, NULL);
-	t->dmx->Stop();
-	delete t->dmx;
+	if (t->dmx)
+	{
+		t->dmx->Stop();
+		delete t->dmx;
+	}
 	hal_info("%s: demux%d: tap closed\n", __func__, t->device);
 	delete t;
 }

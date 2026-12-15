@@ -670,8 +670,8 @@ long hdmi_cec::translateKey(unsigned char code)
 		case CEC_USER_CONTROL_CODE_PAUSE:
 			key = KEY_PLAYPAUSE;
 			break;
-#elif HAVE_ARM_HARDWARE
-		// one key for both on these boxes (from neutrino-tangos evo)
+#elif BOXMODEL_HD51 || BOXMODEL_BRE2ZE4K || BOXMODEL_H7 || BOXMODEL_PROTEK4K || BOXMODEL_HD60 || BOXMODEL_HD61 || BOXMODEL_MULTIBOX || BOXMODEL_MULTIBOXSE
+		// one key for both on the remotes of these boxes, and neutrino binds it to both
 		case CEC_USER_CONTROL_CODE_PLAY:
 		case CEC_USER_CONTROL_CODE_PAUSE:
 			key = KEY_PLAYPAUSE;

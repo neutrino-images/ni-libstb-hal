@@ -228,7 +228,10 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 				memcpy(tmp + tmp_len, Head, sizeof(Head));
 				tmp_len += sizeof(Head);
 				memcpy(tmp + tmp_len, data + cd_pos, len);
-				if (n == 0 && len > 3)
+				/* each SPS, not only the first: a later SPS with the
+				 * same id replaces an earlier one in the decoder, so an
+				 * unpatched repeat would undo the level patch */
+				if (len > 3)
 				{
 					unsigned int i = 0;
 					uint8_t profile_num[] = { 66, 77, 88, 100 };

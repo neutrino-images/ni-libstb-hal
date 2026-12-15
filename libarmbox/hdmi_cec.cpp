@@ -430,10 +430,13 @@ void hdmi_cec::SourceChange(const unsigned char *path, const char *what)
 	else
 	{
 		hal_info(GREEN "[CEC] %s %02X%02X: switched away from the box (%02X%02X)\n" NORMAL, what, path[0], path[1], physicalAddress[0], physicalAddress[1]);
-		if (active_source && !standby)
-			Notify(VIDEO_HDMI_CEC_EVENT_SLEEP);
+		/* set before the receiver hears of it: the standby it may start reads
+		   other_source to leave the television on */
+		const bool was_source = active_source;
 		active_source = false;
 		other_source = true;
+		if (was_source && !standby)
+			Notify(VIDEO_HDMI_CEC_EVENT_SLEEP);
 	}
 }
 

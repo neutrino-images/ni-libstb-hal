@@ -4711,7 +4711,6 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 			}
 		}
 	}
-	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 
 	/* HLS/DASH pick up the changed discard flags on the next read and fetch the
 	 * new rendition themselves; on a live (non-seekable) stream the seek only
@@ -4720,9 +4719,14 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 	 * The new rendition starts at the download position, which is ahead of the
 	 * playback position by everything still buffered in the decoders, so drop
 	 * that buffer: playback jumps forward (closer to live) and the new audio is
-	 * heard at once instead of only when playback reaches its first packet. */
-	if (avContextTab[0] && (isAdaptiveInput(avContextTab[0]) ||
-	    !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL)))
+	 * heard at once instead of only when playback reaches its first packet.
+	 * Decided before the mutex is released, as the end of playback closes the
+	 * context under it. */
+	int32_t noSeek = avContextTab[0] && (isAdaptiveInput(avContextTab[0]) ||
+	    !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL));
+	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+
+	if (noSeek)
 	{
 		ffmpeg_printf(1, "switch audio to track %d without seek (adaptive or live input), clearing output buffers\n", *arg);
 		if (context->output)

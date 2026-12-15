@@ -22,12 +22,16 @@ bool cPlayback::Start(char *filename, int vpid, int vtype, int apid, int ac3, in
 {
 	printf("%s:%s - filename=%s vpid=%u vtype=%d apid=%u ac3=%d duration=%i\n",
 		FILENAME, __func__, filename, vpid, vtype, apid, ac3, duration);
+	mAudioStream = 0;
+	mSubtitleStream = -1;
+	mTeletextStream = -1;
 	return true;
 }
 
 bool cPlayback::SetAPid(int pid, bool /*ac3*/)
 {
 	printf("%s:%s pid %i\n", FILENAME, __func__, pid);
+	mAudioStream = pid;
 	return true;
 }
 
@@ -73,8 +77,9 @@ void cPlayback::FindAllSubtitlePids(int * /*pids*/, unsigned int *numpids, std::
 	*numpids = 0;
 }
 
-bool cPlayback::SetSubtitlePid(int /*pid*/)
+bool cPlayback::SetSubtitlePid(int pid)
 {
+	mSubtitleStream = pid;
 	return true;
 }
 
@@ -142,6 +147,10 @@ uint64_t cPlayback::GetReadCount(void)
 cPlayback::cPlayback(int /*num*/)
 {
 	printf("%s:%s\n", FILENAME, __func__);
+	playing = false;
+	mAudioStream = 0;
+	mSubtitleStream = -1;
+	mTeletextStream = -1;
 }
 
 cPlayback::~cPlayback()

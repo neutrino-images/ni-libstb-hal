@@ -1445,6 +1445,11 @@ void eDVBCIContentControlManagerSession::ci_ccmgr_doClose(eDVBCISlot *tslot)
 
 	descrambler_deinit();
 
+	/* the data comes with the module's open request: a reset or a
+	 * removal can close the session before it */
+	if (!data)
+		return;
+
 	element_init(data);
 	EVP_PKEY_free(data->rsa_device_key);
 	cert_ctx_free(data->cert_ctx);

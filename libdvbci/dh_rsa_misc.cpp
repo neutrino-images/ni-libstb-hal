@@ -148,9 +148,10 @@ LBL_ERR:
 
 /* DH */
 
-/* dest = a new private exponent for the group of dh_p, as DH_generate_key()
- * of OpenSSL 3 makes it for a group without q: a random number of two bits
- * less than dh_p, its top bit set, so that 2^l < (p-1)/2 */
+/* dest = a new private exponent for the group of dh_p: a random number of
+ * l bits, two fewer than dh_p has, with its top bit set, so that
+ * 2^l < (p-1)/2. That is what DH_generate_key() of OpenSSL 3.0.19 and
+ * 3.5.10 gives for the CI+ dh_p, which comes without q. */
 int dh_gen_exp(uint8_t *dest, int dest_len, uint8_t *dh_g, int dh_g_len, uint8_t *dh_p, int dh_p_len)
 {
 	BIGNUM *p, *g, *priv_key;

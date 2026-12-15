@@ -1330,8 +1330,9 @@ static void FFMPEGThread(Context_t *context)
 	int32_t out_sample_rate = 44100;
 	int32_t out_channels = 2;
 	uint64_t out_channel_layout = AV_CH_LAYOUT_STEREO;
-	/* once per stream: the first PCM packet before it is decoded, and a
-	   resampler that cannot be set up */
+	/* logged once: the first PCM packet before it is decoded in this
+	   playback, and a resampler that cannot be set up until the next
+	   restart of the resampler (after a seek or a decoder error) */
 	int32_t pcm_first_logged = 0;
 	int32_t swr_error_logged = 0;
 	uint32_t cAVIdx = 0;
@@ -2035,7 +2036,7 @@ static void FFMPEGThread(Context_t *context)
 								e = swr_init(swr);
 							if (e < 0)
 							{
-								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once per stream */
+								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once until the resampler restarts */
 								if (!swr_error_logged)
 								{
 									swr_error_logged = 1;

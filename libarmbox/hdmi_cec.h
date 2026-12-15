@@ -95,9 +95,10 @@ class hdmi_cec : public OpenThreads::Thread
 		void Wake();
 		/* guards standby, tv_off, active_source, other_source, tv_slept and
 		   tv_answer_until, which the CEC thread shares with the caller's
-		   thread, what other threads hand to the CEC thread, and
+		   thread, what other threads hand to the CEC thread,
 		   logicalAddress, which only the CEC thread writes while it runs
-		   and other threads read to send */
+		   and other threads read to send, and audio_destination with what
+		   the box heard from that device (the audio_ members) */
 		OpenThreads::Mutex state_lock;
 		bool reconfigure;	// a new mode waits for the CEC thread
 		unsigned char requested_type;	// that mode
@@ -141,6 +142,33 @@ class hdmi_cec : public OpenThreads::Thread
 		   it runs on. */
 		void SetEventCallback(void (*callback)(int)) { event_callback = callback; }
 		bool EventCurrent(int event);
+		// what the box last heard from the device volume and mute go to, a VIDEO_HDMI_CEC_AUDIO
+		int GetAudioState();
+		/* The same once it has heard from the device or ms milliseconds have
+		   passed, while a question to the device is out; with nothing heard
+		   and no question out it asks the device first. */
+		int AwaitAudioState(int ms);
+	private:
+		/* The device volume and mute go to, as the box heard it, under
+		   state_lock. Behind the members above, whose places the inline
+		   getters of a program built against an earlier header read. */
+		int audio_state;	// a VIDEO_HDMI_CEC_AUDIO
+		int64_t audio_seen;	// its last answer, in ms of the monotonic clock; 0: none since the reset
+		bool audio_probes;	// volume and mute go to it, so the box asks it
+		bool audio_probing;	// a question to it is due or out
+		uint32_t audio_probe_seq;	// the kernel's sequence number of the question out; 0: not sent yet
+		int64_t audio_probe_due;	// when the CEC thread asks it, in ms of the monotonic clock; 0: not
+		bool audio_changed;	// its state changed, and the CEC thread has yet to report it
+		uint32_t audio_probe_gen;	// counts the resets and the questions asked, so that a question out before leaves a newer one alone
+		void ResetAudio();
+		bool AskAudio();
+		bool AudioSign(int sign);
+		bool AudioResult(unsigned char destination, uint32_t sequence, unsigned char status);
+		void AudioHeard(unsigned char initiator);
+		bool AudioUnsent(unsigned char destination, int error);
+		void ProbeIfDue();
+		int AudioWait();
+		unsigned char AudioDestination();
 };
 
 #endif // __HDMI_CEC_H__

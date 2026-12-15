@@ -50,13 +50,20 @@
 #define GREEN "\x1B[32m"
 #define NORMAL "\x1B[0m"
 
-#define EPOLL_WAIT_TIMEOUT (-1)
 #define EPOLL_MAX_EVENTS (1)
 
 /* How long after the box sent the television to standby a report of its power
    state counts as the answer to the query sent with it. The time leaves room
    for a television busy going to standby; a report after it tells of a change. */
 #define TV_ANSWER_MS 5000
+
+/* How long after the device volume and mute go to last answered a message it
+   did not acknowledge leaves it answering: a device busy with the messages of
+   a key before may miss one. The box asks it once this time has passed. */
+#define AUDIO_GRACE_MS 1000
+/* How often the box asks that device again until it answers, so it gets
+   volume and mute back without a message of its own once it answers. */
+#define AUDIO_PROBE_MS 10000
 
 #define hal_debug(args...) _hal_debug(HAL_DEBUG_INIT, this, args)
 #define hal_info(args...) _hal_info(HAL_DEBUG_INIT, this, args)
@@ -115,6 +122,14 @@ hdmi_cec::hdmi_cec()
 	event_callback = NULL;
 	deviceType = CEC_LOG_ADDR_TYPE_UNREGISTERED;
 	audio_destination = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
+	audio_state = VIDEO_HDMI_CEC_AUDIO_UNKNOWN;
+	audio_seen = 0;
+	audio_probes = false;
+	audio_probing = false;
+	audio_probe_seq = 0;
+	audio_probe_due = 0;
+	audio_changed = false;
+	audio_probe_gen = 0;
 }
 
 hdmi_cec::~hdmi_cec()
@@ -307,20 +322,32 @@ void hdmi_cec::ClaimLogicalAddress()
    it, since the kernel keeps the type claimed when the device was opened, and
    the address is read again either way. And the box waking, from
    SetCECState(). With view on, an awake box then announces itself, once for
-   both, unless the thread is to end meanwhile. */
+   both, unless the thread is to end meanwhile. Before that, a change of the
+   device volume and mute go to, which began or stopped answering, goes to the
+   receiver. */
 void hdmi_cec::HandleRequests()
 {
-	unsigned char type;
-	bool mode, view;
+	unsigned char type, destination;
+	bool mode, view, audio;
+	int answers;
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		mode = reconfigure;
 		view = reconfigure || announce;
+		audio = audio_changed;
 		reconfigure = false;
 		announce = false;
+		audio_changed = false;
 		type = requested_type;
+		destination = audio_destination;
+		answers = audio_state == VIDEO_HDMI_CEC_AUDIO_ANSWERS;
 	}
 
+	if (audio)
+	{
+		hal_info(GREEN "[CEC] %s %s\n" NORMAL, ToString((cec_logical_address)destination), answers ? "answers" : "does not answer");
+		Notify(VIDEO_HDMI_CEC_EVENT_AUDIO);
+	}
 	if (mode)
 	{
 		if (fallback && type != deviceType)
@@ -510,7 +537,8 @@ void hdmi_cec::SourceChange(const unsigned char *path, const char *what, bool ro
 
 /* Whether a request reported to the receiver still holds when the receiver
    gets to it, which may be much later: the television may have switched
-   back to the box, gone to standby or come on since. */
+   back to the box, gone to standby or come on since. A change of the device
+   volume and mute go to always holds: the receiver asks for its state. */
 bool hdmi_cec::EventCurrent(int event)
 {
 	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
@@ -521,7 +549,7 @@ bool hdmi_cec::EventCurrent(int event)
 		case VIDEO_HDMI_CEC_EVENT_SLEEP:
 			return other_source || tv_slept;
 		default:
-			return true; // the power key on the television's remote
+			return true; // the power key on the television's remote, the audio device
 	}
 }
 
@@ -554,10 +582,14 @@ unsigned char hdmi_cec::Initiator()
 /* The kernel tells of a new state of the adapter, mostly a new physical address
    when the television appears on HDMI or goes away (from openATV/OpenPLi enigma2).
    Without this a box started while the television was off stays without an
-   address until it is restarted. */
+   address until it is restarted. The device volume and mute go to is asked
+   again: it may be back from a standby that took the hot plug down, or gone.
+   Lost messages may hold the result of the question out to it, which is then
+   given up, or of another message to it, so it is asked again after them as
+   well. The CEC thread asks it after this round. */
 void hdmi_cec::HandleStateChange()
 {
-	bool changed = false;
+	bool changed = false, lost = false;
 	for (int i = 0; i < 16; i++)
 	{
 		struct cec_event ev;
@@ -570,10 +602,24 @@ void hdmi_cec::HandleStateChange()
 			changed = true;
 		}
 		else if (ev.event == CEC_EVENT_LOST_MSGS)
+		{
 			hal_info(RED "[CEC] lost %u messages\n" NORMAL, ev.lost_msgs.lost_msgs);
+			lost = true;
+		}
 	}
 	if (changed)
 		GetCECAddressInfo();
+	if (changed || lost)
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (lost && audio_probe_seq)
+		{
+			audio_probe_seq = 0;
+			audio_probing = false;
+		}
+		if (!audio_probing)
+			AskAudio();
+	}
 }
 
 void hdmi_cec::ReplyDeckStatus(unsigned char destination)
@@ -607,7 +653,16 @@ void hdmi_cec::SendCECMessage(struct cec_message &txmessage, int sleeptime)
 			msg.len = txmessage.length + 1;
 			/* queued, the result comes back through CEC_RECEIVE */
 			if (ioctl(hdmiFd, CEC_TRANSMIT, &msg) < 0)
-				hal_info(RED "[CEC] transmit '%s' failed (%m)\n" NORMAL, ToString((cec_opcode)txmessage.data[0]));
+			{
+				const int error = errno;
+				// a failure for the audio device shows in its state, which is logged
+				const bool audio = AudioUnsent(txmessage.destination, error);
+				errno = error;
+				if (audio)
+					hal_debug(RED "[CEC] transmit '%s' failed (%m)\n" NORMAL, ToString((cec_opcode)txmessage.data[0]));
+				else
+					hal_info(RED "[CEC] transmit '%s' failed (%m)\n" NORMAL, ToString((cec_opcode)txmessage.data[0]));
+			}
 		}
 		else
 		{
@@ -634,13 +689,24 @@ void hdmi_cec::SetCECAutoView(bool state)
 void hdmi_cec::SetCECState(bool state)
 {
 	struct cec_message message;
-	bool shows_other;
+	bool shows_other, probe = false;
 	unsigned char initiator;
 
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		standby = state;
 		shows_other = other_source;
+		/* Asleep, the box does not ask the device volume and mute go to; a
+		   question already out ends with its result. Waking, it asks the
+		   device again, which may have come or gone while the box slept. */
+		if (state)
+		{
+			audio_probe_due = 0;
+			if (!audio_probe_seq)
+				audio_probing = false;
+		}
+		else
+			probe = AskAudio();
 		// the television's answer to the query below tells whether it went
 		if (standby_cec_activ && state && !other_source)
 		{
@@ -673,7 +739,7 @@ void hdmi_cec::SetCECState(bool state)
 		SendCECMessage(message);
 	}
 
-	if ((autoview_cec_activ) && !state)
+	if (((autoview_cec_activ) && !state) || probe)
 		Wake();
 }
 
@@ -915,12 +981,20 @@ bool hdmi_cec::Start()
 	   wake-up it did not read before it ended, would claim that mode again
 	   after the one this start opened the device for. The new thread
 	   announces the box itself as it starts, and a power report the
-	   television owed before is not waited for. */
+	   television owed before is not waited for. Nothing is known of the
+	   device volume and mute go to: an awake box asks it as the thread
+	   starts. */
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		reconfigure = false;
 		announce = false;
 		tv_answer_until = 0;
+		ResetAudio();
+		if (fallback && audio_probes && !standby)
+		{
+			audio_probing = true;
+			audio_probe_due = monotonic_ms();
+		}
 	}
 	uint64_t count;
 	if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
@@ -953,6 +1027,13 @@ bool hdmi_cec::Stop()
 		return false;
 	}
 
+	{
+		// without the thread nothing is heard, on either device
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		ResetAudio();
+		audio_state = VIDEO_HDMI_CEC_AUDIO_UNKNOWN;
+	}
+
 	if (hdmiFd >= 0)
 	{
 		close(hdmiFd);
@@ -980,7 +1061,8 @@ void hdmi_cec::run()
 
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, hdmiFd, &event);
 
-	// Stop(), a new mode (SetCECMode) and the box waking (SetCECState) wake it here
+	/* Stop(), a new mode (SetCECMode), the box waking (SetCECState), a change
+	   of the audio device to report and a question for it wake it here */
 	event.data.fd = wakeFd;
 	event.events = EPOLLIN;
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, wakeFd, &event);
@@ -988,12 +1070,14 @@ void hdmi_cec::run()
 	std::array<struct epoll_event, EPOLL_MAX_EVENTS> events;
 
 	GetCECAddressInfo();
+	ProbeIfDue();
 	if (autoview_cec_activ && Announcing())
 		ViewOn();
 
 	while (running)
 	{
-		n = epoll_wait(epollfd, events.data(), EPOLL_MAX_EVENTS, EPOLL_WAIT_TIMEOUT);
+		// until the next question for the audio device is due, if one is
+		n = epoll_wait(epollfd, events.data(), EPOLL_MAX_EVENTS, AudioWait());
 		for (int i = 0; i < n; ++i)
 		{
 			if (events[i].data.fd == wakeFd)
@@ -1010,6 +1094,7 @@ void hdmi_cec::run()
 			if (events[i].events & EPOLLIN)
 				Receive(events[i].events);
 		}
+		ProbeIfDue();
 	}
 	close(epollfd);
 }
@@ -1032,9 +1117,18 @@ void hdmi_cec::Receive(int what)
 			/* the result of one of our own non-blocking transmits */
 			if (msg.sequence && msg.tx_status)
 			{
+				// a failure for the audio device shows in its state, which is logged
+				const bool audio = AudioResult(cec_msg_destination(&msg), msg.sequence, msg.tx_status);
 				if (!(msg.tx_status & CEC_TX_STATUS_OK))
-					hal_info(RED "[CEC] transmit '%s' to %X failed (status 0x%02X, nack %u)\n" NORMAL,
-						msg.len > 1 ? ToString((cec_opcode)msg.msg[1]) : "poll", cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
+				{
+					const char *what = msg.len > 1 ? ToString((cec_opcode)msg.msg[1]) : "poll";
+					if (audio)
+						hal_debug(RED "[CEC] transmit '%s' to %X failed (status 0x%02X, nack %u)\n" NORMAL,
+							what, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
+					else
+						hal_info(RED "[CEC] transmit '%s' to %X failed (status 0x%02X, nack %u)\n" NORMAL,
+							what, cec_msg_destination(&msg), msg.tx_status, msg.tx_nack_cnt);
+				}
 				return;
 			}
 			if ((msg.rx_status & CEC_RX_STATUS_OK) && msg.len >= 2 && msg.len <= CEC_MAX_MSG_SIZE)
@@ -1045,6 +1139,7 @@ void hdmi_cec::Receive(int what)
 				rxmessage.opcode = cec_msg_opcode(&msg);
 				memcpy(&rxmessage.data, &msg.msg[1], rxmessage.length);
 				hasdata = true;
+				AudioHeard(rxmessage.initiator);
 			}
 		}
 		else
@@ -1330,7 +1425,7 @@ void hdmi_cec::send_key(unsigned char key, unsigned char destination)
 void hdmi_cec::request_audio_status()
 {
 	struct cec_message txmessage;
-	txmessage.destination = audio_destination;
+	txmessage.destination = AudioDestination();
 	txmessage.initiator = Initiator();
 	txmessage.data[0] = CEC_OPCODE_GIVE_AUDIO_STATUS;
 	txmessage.length = 1;
@@ -1339,31 +1434,268 @@ void hdmi_cec::request_audio_status()
 
 void hdmi_cec::vol_up()
 {
-	send_key(CEC_USER_CONTROL_CODE_VOLUME_UP, audio_destination);
+	send_key(CEC_USER_CONTROL_CODE_VOLUME_UP, AudioDestination());
 	request_audio_status();
 }
 void hdmi_cec::vol_down()
 {
-	send_key(CEC_USER_CONTROL_CODE_VOLUME_DOWN, audio_destination);
+	send_key(CEC_USER_CONTROL_CODE_VOLUME_DOWN, AudioDestination());
 	request_audio_status();
 }
 void hdmi_cec::toggle_mute()
 {
-	send_key(CEC_USER_CONTROL_CODE_MUTE, audio_destination);
+	send_key(CEC_USER_CONTROL_CODE_MUTE, AudioDestination());
 	request_audio_status();
 }
 
+// the device volume and mute go to, for a message sent from any thread
+unsigned char hdmi_cec::AudioDestination()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return audio_destination;
+}
+
+/* The audio system unless the television is chosen, as before. Volume over
+   CEC switched off keeps the audio system as the destination, but the box
+   does not ask it. A new destination, or asking switched on or off, starts
+   from nothing heard; while the CEC thread runs it asks the device at once. */
 void hdmi_cec::SetAudioDestination(int audio_dest)
 {
-	switch (audio_dest)
+	const unsigned char destination = audio_dest == VIDEO_HDMI_CEC_VOL_TV ? CEC_OP_PRIM_DEVTYPE_TV : CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
+	const bool probes = audio_dest != VIDEO_HDMI_CEC_VOL_OFF;
+	bool wake;
 	{
-		case 2:
-			audio_destination = CEC_OP_PRIM_DEVTYPE_TV;
-			break;
-		case 1:
-		default:
-			audio_destination = CEC_OP_PRIM_DEVTYPE_AUDIOSYSTEM;
-			break;
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (destination == audio_destination && probes == audio_probes)
+			return;
+		audio_destination = destination;
+		audio_probes = probes;
+		ResetAudio();
+		wake = AskAudio();
 	}
+	if (wake)
+		Wake();
+}
+
+// what the box last heard from the device volume and mute go to
+int hdmi_cec::GetAudioState()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return audio_state;
+}
+
+/* Waits on the monotonic clock, so setting the time does not shorten or
+   stretch the wait, and in steps of 10 ms, as the answer comes on the CEC
+   thread. A transmit that cannot go out ends the question at once. */
+int hdmi_cec::AwaitAudioState(int ms)
+{
+	const int64_t until = monotonic_ms() + ms;
+	bool wake;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		wake = audio_state == VIDEO_HDMI_CEC_AUDIO_UNKNOWN && !audio_probing && AskAudio();
+	}
+	if (wake)
+		Wake();
+	for (;;)
+	{
+		{
+			OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+			if (audio_state != VIDEO_HDMI_CEC_AUDIO_UNKNOWN || !audio_probing || !running)
+				return audio_state;
+		}
+		if (monotonic_ms() >= until)
+			return GetAudioState();
+		usleep(10000);
+	}
+}
+
+/* Nothing heard from the device volume and mute go to, nothing asked; under
+   state_lock. Only /dev/cec0 reports whether a message was acknowledged:
+   over /dev/hdmi_cec the device counts as answering, as before. */
+void hdmi_cec::ResetAudio()
+{
+	audio_state = fallback ? VIDEO_HDMI_CEC_AUDIO_UNKNOWN : VIDEO_HDMI_CEC_AUDIO_ANSWERS;
+	audio_seen = 0;
+	audio_probing = false;
+	audio_probe_seq = 0;
+	audio_probe_due = 0;
+	audio_changed = false;
+	audio_probe_gen++;
+}
+
+/* Has the CEC thread ask the device volume and mute go to at once, on
+   /dev/cec0 while the thread runs, the box is awake and volume goes over
+   CEC; under state_lock. Returns whether the thread is to be woken for it. */
+bool hdmi_cec::AskAudio()
+{
+	if (!fallback || !running || standby || !audio_probes)
+		return false;
+	audio_probing = true;
+	audio_probe_seq = 0;
+	audio_probe_due = monotonic_ms();
+	audio_probe_gen++;
+	return true;
+}
+
+/* What a message to or from the device volume and mute go to tells: sign > 0
+   that it answers, sign < 0 that it does not, 0 nothing. Silence counts once
+   AUDIO_GRACE_MS have passed since it last answered, or when it has not
+   answered since the last reset; from then on the CEC thread asks it every
+   AUDIO_PROBE_MS while the box is awake and volume goes over CEC. Silence
+   before then has the CEC thread ask it once they have passed, unless a
+   question is due already. An answer makes a question not sent yet moot.
+   Under state_lock; returns whether the CEC thread is to be woken, to report
+   a change of the state or for a question newly due. */
+bool hdmi_cec::AudioSign(int sign)
+{
+	const int64_t now = monotonic_ms();
+	int state = audio_state;
+
+	if (sign > 0)
+	{
+		state = VIDEO_HDMI_CEC_AUDIO_ANSWERS;
+		audio_seen = now;
+		audio_probe_due = 0;
+		if (!audio_probe_seq)
+			audio_probing = false;
+	}
+	else if (sign < 0 && (!audio_seen || now - audio_seen >= AUDIO_GRACE_MS))
+	{
+		if (audio_state != VIDEO_HDMI_CEC_AUDIO_SILENT)
+			audio_probe_due = (!standby && audio_probes) ? now + AUDIO_PROBE_MS : 0;
+		state = VIDEO_HDMI_CEC_AUDIO_SILENT;
+	}
+	else if (sign < 0 && !audio_probe_due && !standby && audio_probes)
+	{
+		audio_probe_due = audio_seen + AUDIO_GRACE_MS;
+		return true;
+	}
+	if (state == audio_state)
+		return false;
+	audio_state = state;
+	audio_changed = true;
+	return true;
+}
+
+/* The result of a transmit, on the CEC thread. The question the CEC thread
+   asked ends with its own result. For the device volume and mute go to an
+   acknowledgement tells that it answers, which the kernel reports as OK also
+   after a retry that a NACK went before, and a NACK alone that it does not.
+   Returns whether the message went to that device. */
+bool hdmi_cec::AudioResult(unsigned char destination, uint32_t sequence, unsigned char status)
+{
+	bool wake;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (audio_probe_seq && sequence == audio_probe_seq)
+		{
+			audio_probing = false;
+			audio_probe_seq = 0;
+		}
+		if (!fallback || destination != audio_destination)
+			return false;
+		wake = AudioSign((status & CEC_TX_STATUS_OK) ? 1 : (status & CEC_TX_STATUS_NACK) ? -1 : 0);
+	}
+	if (wake)
+		Wake();
+	return true;
+}
+
+// a message received on the CEC thread: one from the device volume and mute go to tells that it answers
+void hdmi_cec::AudioHeard(unsigned char initiator)
+{
+	bool wake;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		wake = fallback && initiator == audio_destination && AudioSign(1);
+	}
+	if (wake)
+		Wake();
+}
+
+/* A transmit the kernel refused. Without a logical address, as while the hot
+   plug is down, no message reaches the device volume and mute go to; other
+   errors tell nothing of it. Returns whether the message was for it. */
+bool hdmi_cec::AudioUnsent(unsigned char destination, int error)
+{
+	bool wake;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (!fallback || destination != audio_destination)
+			return false;
+		wake = AudioSign(error == ENONET ? -1 : 0);
+	}
+	if (wake)
+		Wake();
+	return true;
+}
+
+/* On the CEC thread: asks the device volume and mute go to for its audio
+   status once the question is due, as long as the box is awake and volume
+   goes over CEC. Its own transmit and log line, at debug level: asked every
+   AUDIO_PROBE_MS while the device does not answer, it would fill the log. */
+void hdmi_cec::ProbeIfDue()
+{
+	struct cec_msg msg;
+	unsigned char destination;
+	uint32_t gen;
+	{
+		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		const int64_t now = monotonic_ms();
+		if (!audio_probe_due || now < audio_probe_due)
+			return;
+		audio_probe_due = 0;
+		if (!fallback || !running || standby || !audio_probes || hdmiFd < 0)
+		{
+			audio_probing = false;
+			return;
+		}
+		// asked again until it answers: a question may end without a sign
+		if (audio_state != VIDEO_HDMI_CEC_AUDIO_ANSWERS)
+			audio_probe_due = now + AUDIO_PROBE_MS;
+		audio_probing = true;
+		destination = audio_destination;
+		gen = audio_probe_gen;
+		cec_msg_init(&msg, logicalAddress, destination);
+	}
+	msg.msg[1] = CEC_MSG_GIVE_AUDIO_STATUS;
+	msg.len = 2;
+	hal_debug(GREEN "[CEC] asking %s for its audio status\n" NORMAL, ToString((cec_logical_address)destination));
+	/* A reset or a question asked meanwhile (SetAudioDestination,
+	   SetCECState) has counted audio_probe_gen up: this question then
+	   neither ends the newer one nor hands its sequence number on to it,
+	   and its failure is no sign for it: the newer one is asked itself. */
+	if (::ioctl(hdmiFd, CEC_TRANSMIT, &msg) < 0)
+	{
+		const int error = errno;
+		bool wake = false;
+		hal_debug(RED "[CEC] asking %s failed (%s)\n" NORMAL, ToString((cec_logical_address)destination), strerror(error));
+		{
+			OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+			if (gen == audio_probe_gen)
+			{
+				audio_probing = false;
+				// a refused transmit, counted as AudioUnsent() counts it
+				wake = fallback && destination == audio_destination && AudioSign(error == ENONET ? -1 : 0);
+			}
+		}
+		if (wake)
+			Wake();
+		return;
+	}
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	if (gen == audio_probe_gen)
+		audio_probe_seq = msg.sequence;
+}
+
+// on the CEC thread: how long it may wait for the device before a question is due, in ms; -1: no question due
+int hdmi_cec::AudioWait()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	if (!audio_probe_due)
+		return -1;
+	const int64_t left = audio_probe_due - monotonic_ms();
+	return left > 0 ? (int)left : 0;
 }
 

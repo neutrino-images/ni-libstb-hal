@@ -149,16 +149,28 @@ typedef enum
 	VIDEO_HDMI_CEC_VOL_TV = 2
 } VIDEO_HDMI_CEC_VOL;
 
-/* What the television asks of the box over CEC, handed to the callback set
-   with cVideo::SetCECEventCallback. It runs on the CEC thread; the receiver
-   decides by its own settings whether to act, and before it acts asks
-   cVideo::IsCECEventCurrent whether the request still holds. */
+/* What the television asks of the box over CEC, and a change of the device
+   volume and mute go to, handed to the callback set with
+   cVideo::SetCECEventCallback. It runs on the CEC thread; the receiver
+   decides by its own settings whether to act, and before it acts on a
+   request asks cVideo::IsCECEventCurrent whether it still holds. */
 typedef enum
 {
 	VIDEO_HDMI_CEC_EVENT_WAKEUP = 1,	// the television switched to the box or came on showing it
 	VIDEO_HDMI_CEC_EVENT_SLEEP = 2,		// the television switched away or went to standby
-	VIDEO_HDMI_CEC_EVENT_POWER = 3		// power key on the television's remote
+	VIDEO_HDMI_CEC_EVENT_POWER = 3,		// power key on the television's remote
+	VIDEO_HDMI_CEC_EVENT_AUDIO = 4		// the device for volume and mute began or stopped answering
 } VIDEO_HDMI_CEC_EVENT;
+
+/* What the box last heard from the device volume and mute go to
+   (SetAudioDestination). Only /dev/cec0 tells whether a message was
+   acknowledged; over /dev/hdmi_cec the device counts as answering. */
+typedef enum
+{
+	VIDEO_HDMI_CEC_AUDIO_UNKNOWN = 0,	// nothing heard since the link opened or the device changed
+	VIDEO_HDMI_CEC_AUDIO_ANSWERS = 1,	// it acknowledged a message or sent one
+	VIDEO_HDMI_CEC_AUDIO_SILENT = 2		// a message to it went unacknowledged or could not be sent
+} VIDEO_HDMI_CEC_AUDIO;
 
 typedef enum
 {

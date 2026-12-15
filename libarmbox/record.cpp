@@ -408,17 +408,30 @@ bool cRecord::Start(int fd, unsigned short vpid, unsigned short *apids, int nump
 			t->dmx = new cDemux(dmx_num);
 			t->dmx->Open(DMX_TP_CHANNEL, NULL, bufsize_dmx);
 			errno = 0;
-			if (t->dmx->pesFilter(vpid))
-				hal_info("%s: dmx unit %d (demux%d): pes filter pid 0x%04x ok\n",
-					__func__, dmx_num, device, vpid);
-			else
+			if (!t->dmx->pesFilter(vpid))
+			{
+				/* Without its filter the tap reads nothing, and no read
+				 * fails: the recording would stay empty unseen, and every
+				 * later one on the device with it. So it fails here. */
+				if (!errno)
+					errno = EINVAL;
 				hal_info("%s: dmx unit %d (demux%d): pes filter pid 0x%04x FAILED (%m)\n",
 					__func__, dmx_num, device, vpid);
+				delete t->dmx;
+				delete t;
+				pthread_mutex_unlock(&tap_mutex);
+				exit_flag = RECORD_FAILED_READ;
+				return false;
+			}
+			hal_info("%s: dmx unit %d (demux%d): pes filter pid 0x%04x ok\n",
+				__func__, dmx_num, device, vpid);
 			t->pids.insert(vpid);
 			t->dmx->Start();
 			t->running = true;
-			if (pthread_create(&t->thread, 0, tap_thread, t))
+			int err = pthread_create(&t->thread, 0, tap_thread, t);
+			if (err)
 			{
+				errno = err;
 				hal_info("%s: error creating tap thread! (%m)\n", __func__);
 				delete t->dmx;
 				delete t;

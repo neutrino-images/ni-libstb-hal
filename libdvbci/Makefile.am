@@ -9,6 +9,7 @@ AM_LDFLAGS = -lpthread -lcrypto -lssl
 
 libdvbci_la_SOURCES = \
 	dvbci_session.cpp \
+	dvbci_parse.cpp \
 	dvbci_mmi.cpp \
 	dvbci_camgr.cpp \
 	misc.cpp \

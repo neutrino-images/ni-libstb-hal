@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "dvbci_session.h"
+#include "dvbci_parse.h"
 #include "dvbci_resmgr.h"
 #include "dvbci_appmgr.h"
 #include "dvbci_camgr.h"
@@ -73,22 +74,6 @@ int eDVBCISession::buildLengthField(unsigned char *pkt, int len)
 		printf("[CI SESS] too big length\n");
 		exit(0);
 	}
-}
-
-int eDVBCISession::parseLengthField(const unsigned char *pkt, int &len)
-{
-	len = 0;
-	if (!(*pkt & 0x80))
-	{
-		len = *pkt;
-		return 1;
-	}
-	for (int i = 0; i < (pkt[0] & 0x7F); ++i)
-	{
-		len <<= 8;
-		len |= pkt[i + 1];
-	}
-	return (pkt[0] & 0x7F) + 1;
 }
 
 void eDVBCISession::sendAPDU(const unsigned char *tag, const void *data, int len)
@@ -286,13 +271,10 @@ int eDVBCISession::pollAll()
 
 void eDVBCISession::receiveData(eDVBCISlot *slot, const unsigned char *ptr, size_t len)
 {
-	if ((ptr[0] == 0x90 || ptr[0] == 0x95) && (ptr[3] == 0))
+	if (len >= 4 && (ptr[0] == 0x90 || ptr[0] == 0x95) && (ptr[3] == 0))
 	{
 		printf("[CI SESS] ****Mist: %02x %02x %02x %02x\n", ptr[0], ptr[1], ptr[2], ptr[3]);
 	}
-	const unsigned char *pkt = (const unsigned char *)ptr;
-	unsigned char tag = *pkt++;
-	int llen, hlen;
 
 	printf("[CI SESS] receiveData slot: %p <- ", slot);
 
@@ -302,8 +284,16 @@ void eDVBCISession::receiveData(eDVBCISlot *slot, const unsigned char *ptr, size
 #endif
 	printf("\n");
 
-	llen = parseLengthField(pkt, hlen);
-	pkt += llen;
+	ciSessionHeader header;
+	if (!ciParseSessionHeader(ptr, len, header))
+	{
+		printf("[CI SESS] PROTOCOL: header of a session message with %zu bytes is not complete\n", len);
+		return;
+	}
+
+	unsigned char tag = header.tag;
+	const unsigned char *pkt = header.data;
+	int hlen = header.data_len;
 
 	eDVBCISession *session = NULL;
 
@@ -357,37 +347,21 @@ void eDVBCISession::receiveData(eDVBCISlot *slot, const unsigned char *ptr, size
 		}
 	}
 
-	hlen += llen + 1; // lengthfield and tag
-
-	pkt = ((const unsigned char *)ptr) + hlen;
-	len -= hlen;
+	pkt = ptr + header.size;
+	len -= header.size;
 
 	if (session)
 	{
-		while (len > 0)
+		ciApdu apdu;
+		while (ciNextApdu(pkt, len, apdu))
 		{
-			int alen;
-			const unsigned char *stag = pkt;
-			pkt += 3; // tag
-			len -= 3;
-			hlen = parseLengthField(pkt, alen);
-			pkt += hlen;
-			len -= hlen;
-
-			//printf("len = %d, hlen = %d, alen = %d\n", len, hlen, alen);
-
-			if (((len - alen) > 0) && ((len - alen) < 3))
-			{
+			if (apdu.announced > apdu.len)
+				printf("[CI SESS] PROTOCOL: APDU of %d bytes cut to the %d bytes received\n", apdu.announced, apdu.len);
+			else if (apdu.announced < apdu.len)
 				printf("[CI SESS] WORKAROUND: applying work around MagicAPDULength\n");
-				alen = len;
-			}
 
-			//printf("1. Call receivedAPDU tag = 0x%2x, len = %d\n", (int) stag, alen);
-
-			if (session->receivedAPDU(stag, pkt, alen))
+			if (session->receivedAPDU(apdu.tag, apdu.data, apdu.len))
 				session->action = 1;
-			pkt += alen;
-			len -= alen;
 		}
 	}
 	if (len)

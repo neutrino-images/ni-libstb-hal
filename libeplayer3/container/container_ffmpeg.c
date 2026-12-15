@@ -2011,10 +2011,16 @@ static void FFMPEGThread(Context_t *context)
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
 							/* FFmpeg 7 dropped the in_/out_channel_layout masks; the
 							   AVChannelLayout options exist since FFmpeg 5.1 */
-							AVChannelLayout out_ch_layout;
-							av_channel_layout_from_mask(&out_ch_layout, out_channel_layout);
-							av_opt_set_chlayout(swr, "in_chlayout",     &c->ch_layout,      0);
-							av_opt_set_chlayout(swr, "out_chlayout",    &out_ch_layout,     0);
+							AVChannelLayout out_ch_layout = { 0 };
+							/* a mask of 0 (a channel count without a default layout,
+							   no downmix) makes no layout: the input's is kept then */
+							e = av_channel_layout_from_mask(&out_ch_layout, out_channel_layout);
+							if (e < 0)
+								e = av_channel_layout_copy(&out_ch_layout, &c->ch_layout);
+							if (e >= 0)
+								e = av_opt_set_chlayout(swr, "in_chlayout",  &c->ch_layout,  0);
+							if (e >= 0)
+								e = av_opt_set_chlayout(swr, "out_chlayout", &out_ch_layout, 0);
 							av_channel_layout_uninit(&out_ch_layout);
 #else
 							av_opt_set_int(swr, "in_channel_layout",    c->channel_layout,  0);
@@ -2025,14 +2031,15 @@ static void FFMPEGThread(Context_t *context)
 							av_opt_set_int(swr, "in_sample_fmt",        c->sample_fmt,      0);
 							av_opt_set_int(swr, "out_sample_fmt",       AV_SAMPLE_FMT_S16,  0);
 
-							e = swr_init(swr);
+							if (e >= 0)
+								e = swr_init(swr);
 							if (e < 0)
 							{
 								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once per stream */
 								if (!swr_error_logged)
 								{
 									swr_error_logged = 1;
-									hal_info("[container_ffmpeg] swr_init: %d (ocl=0x%llx isr=%d osr=%d isf=%d osf=%d), PCM audio dropped\n",
+									hal_info("[container_ffmpeg] resampler setup: %d (ocl=0x%llx isr=%d osr=%d isf=%d osf=%d), PCM audio dropped\n",
 										e, (unsigned long long)out_channel_layout, c->sample_rate, out_sample_rate, (int)c->sample_fmt, (int)AV_SAMPLE_FMT_S16);
 								}
 								swr_free(&swr);

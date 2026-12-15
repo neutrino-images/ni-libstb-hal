@@ -18,7 +18,9 @@
 static int initialized = 0;
 
 /* The frontends are asked here, before neutrino opens them: as neutrino does,
-   on adapters 0 to 3, frontends 0 to 3. */
+   on adapters 0 to 3, frontends 0 to 3, and every one that opens counts. They
+   are opened for reading only, because a writer's open starts the frontend
+   up; a tuner another program holds for writing counts all the same. */
 static int frontend_count(void)
 {
 	int count = 0;
@@ -26,8 +28,11 @@ static int frontend_count(void)
 	for (int a = 0; a < 4; a++)
 		for (int f = 0; f < 4; f++) {
 			snprintf(name, sizeof(name), "/dev/dvb/adapter%d/frontend%d", a, f);
-			if (access(name, F_OK) == 0)
-				count++;
+			int fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			count++;
+			close(fd);
 		}
 	return count;
 }

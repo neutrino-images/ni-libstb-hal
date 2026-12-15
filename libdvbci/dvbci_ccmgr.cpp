@@ -763,6 +763,11 @@ static int check_ci_certificates(struct cc_ctrl_data *cc_data)
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 
+	/* restart_dh_challenge() creates the context at the module's auth
+	 * nonce; before it there is nothing to check the certificates with */
+	if (!ctx)
+		return -1;
+
 	/* check if both certificates are available before we push and verify them */
 
 	/* check for CICAM_BrandCert */

@@ -90,6 +90,7 @@ hdmi_cec::hdmi_cec()
 	wakeFd = -1;
 	reconfigure = false;
 	requested_type = CEC_LOG_ADDR_TYPE_UNREGISTERED;
+	announce = false;
 	volume = 0;
 	fallback = false;
 	tv_off = true;
@@ -136,8 +137,9 @@ bool hdmi_cec::SetCECMode(VIDEO_HDMI_CEC_MODE _deviceType)
 
 	hal_info(GREEN "[CEC] switch on %s\n" NORMAL, __func__);
 
-	/* A running thread takes the new mode itself (Reconfigure): while it runs
-	   it alone writes the address, and the caller does not wait for the bus. */
+	/* A running thread takes the new mode itself (HandleRequests): while it
+	   runs it alone claims and reads the address, and the caller does not wait
+	   for the bus. */
 	if (running)
 	{
 		{
@@ -208,7 +210,9 @@ bool hdmi_cec::SetCECMode(VIDEO_HDMI_CEC_MODE _deviceType)
 /* Claims the logical address for deviceType on /dev/cec0, in blocking mode,
    so the call returns once the kernel has polled the bus for a free address:
    on a descriptor in non-blocking mode the claim would only begin, and a
-   message sent before it ends would go out without an address. */
+   message sent before it ends would go out without an address. The mode
+   belongs to the open device, which other threads send on as well: a message
+   one of them sends during the claim waits until it has gone out. */
 void hdmi_cec::ClaimLogicalAddress()
 {
 	struct cec_caps caps = {};
@@ -283,28 +287,35 @@ void hdmi_cec::ClaimLogicalAddress()
 		fcntl(hdmiFd, F_SETFL, flags);
 }
 
-/* A new mode that SetCECMode() handed over while the thread runs. On /dev/cec0
-   the logical address is claimed anew for it, since the kernel keeps the type
-   claimed when the device was opened; the address is read again either way,
-   and with view on an awake box announces itself. */
-void hdmi_cec::Reconfigure()
+/* What other threads handed to the CEC thread. A new mode, from SetCECMode()
+   while the thread runs: on /dev/cec0 the logical address is claimed anew for
+   it, since the kernel keeps the type claimed when the device was opened, and
+   the address is read again either way. And the box waking, from
+   SetCECState(). With view on, an awake box then announces itself, once for
+   both, unless the thread is to end meanwhile. */
+void hdmi_cec::HandleRequests()
 {
 	unsigned char type;
+	bool mode, view;
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
-		if (!reconfigure)
-			return;
+		mode = reconfigure;
+		view = reconfigure || announce;
 		reconfigure = false;
+		announce = false;
 		type = requested_type;
 	}
 
-	if (fallback && type != deviceType)
+	if (mode)
 	{
-		deviceType = type;
-		ClaimLogicalAddress();
+		if (fallback && type != deviceType)
+		{
+			deviceType = type;
+			ClaimLogicalAddress();
+		}
+		GetCECAddressInfo();
 	}
-	GetCECAddressInfo();
-	if (autoview_cec_activ && !Asleep())
+	if (view && autoview_cec_activ && Announcing())
 		ViewOn();
 }
 
@@ -361,8 +372,11 @@ void hdmi_cec::GetCECAddressInfo()
 		if (hasdata)
 		{
 			deviceType = addressinfo.type;
-			logicalAddress = addressinfo.logical;
-			// 0.0.0.0 is the television itself, never the box (from neutrino-tangos evo)
+			{
+				OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+				logicalAddress = addressinfo.logical;
+			}
+			// 0.0.0.0 is the television itself, never the box
 			if (addressinfo.physical[0] == 0x00 && addressinfo.physical[1] == 0x00)
 			{
 				hal_info(RED "[CEC] %s: physical address 0000 is wrong, skipping\n" NORMAL, __func__);
@@ -483,6 +497,20 @@ bool hdmi_cec::TvOff()
 	return tv_off;
 }
 
+// an announcement goes on while the thread is not to end and the box is awake
+bool hdmi_cec::Announcing()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return running && !standby;
+}
+
+// the box's logical address, for a message sent from a thread other than the CEC thread
+unsigned char hdmi_cec::Initiator()
+{
+	OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+	return logicalAddress;
+}
+
 /* The kernel tells of a new state of the adapter, mostly a new physical address
    when the television appears on HDMI or goes away (from openATV/OpenPLi enigma2).
    Without this a box started while the television was off stays without an
@@ -567,6 +595,7 @@ void hdmi_cec::SetCECState(bool state)
 {
 	struct cec_message message;
 	bool shows_other;
+	unsigned char initiator;
 
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
@@ -574,19 +603,24 @@ void hdmi_cec::SetCECState(bool state)
 		shows_other = other_source;
 		if (standby_cec_activ && state && !other_source)
 			tv_slept = true;
+		/* The CEC thread announces the waking box (HandleRequests), as it
+		   alone claims and reads the address while it runs; going to
+		   standby withdraws an announcement not made yet. */
+		announce = !state && autoview_cec_activ;
+		initiator = logicalAddress;
 	}
 
 	if ((standby_cec_activ) && state && shows_other)
 		hal_info(GREEN "[CEC] the television shows another source, leaving it on\n" NORMAL);
 	else if ((standby_cec_activ) && state)
 	{
-		message.initiator = logicalAddress;
+		message.initiator = initiator;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
 		message.data[0] = CEC_MSG_STANDBY;
 		message.length = 1;
 		SendCECMessage(message);
 
-		message.initiator = logicalAddress;
+		message.initiator = initiator;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
 		message.data[0] = CEC_MSG_GIVE_DEVICE_POWER_STATUS;
 		message.length = 1;
@@ -594,12 +628,16 @@ void hdmi_cec::SetCECState(bool state)
 	}
 
 	if ((autoview_cec_activ) && !state)
-		ViewOn();
+		Wake();
 }
 
-/* Turns the television on to the box and announces the box as its source.
-   It leaves the box's own state alone: only SetCECState() changes that, on
-   behalf of cVideo::Standby(). */
+/* Turns the television on to the box and announces the box as its source, on
+   the CEC thread. Before each try to turn the television on, before naming
+   the box the source and before the rest, it stops once the thread is to end
+   or the box has gone to standby: the television would come on for a box that
+   sleeps, and a stop would wait for the messages left, a quarter of a second
+   each on /dev/hdmi_cec. It leaves the box's own state alone: only
+   SetCECState() changes that, on behalf of cVideo::Standby(). */
 void hdmi_cec::ViewOn()
 {
 	struct cec_message message;
@@ -622,6 +660,8 @@ void hdmi_cec::ViewOn()
 	while (TvOff() && (cnt < 5))
 	{
 #endif
+		if (!Announcing())
+			return;
 
 		message.initiator = logicalAddress;
 		message.destination = CEC_OP_PRIM_DEVTYPE_TV;
@@ -644,11 +684,16 @@ void hdmi_cec::ViewOn()
 
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+		if (!running || standby)
+			return;
 		active_source = true;
 		other_source = false;
 		tv_slept = false;
 	}
 	SendActiveSource();
+
+	if (!Announcing())
+		return;
 
 	message.initiator = logicalAddress;
 	message.destination = CEC_LOG_ADDR_BROADCAST;
@@ -822,10 +867,12 @@ bool hdmi_cec::Start()
 
 	/* Nothing an earlier thread left behind: a mode handed to it, or a
 	   wake-up it did not read before it ended, would claim that mode again
-	   after the one this start opened the device for. */
+	   after the one this start opened the device for. The new thread
+	   announces the box itself as it starts. */
 	{
 		OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
 		reconfigure = false;
+		announce = false;
 	}
 	uint64_t count;
 	if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
@@ -885,7 +932,7 @@ void hdmi_cec::run()
 
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, hdmiFd, &event);
 
-	// Stop() and a new mode (SetCECMode) wake it here
+	// Stop(), a new mode (SetCECMode) and the box waking (SetCECState) wake it here
 	event.data.fd = wakeFd;
 	event.events = EPOLLIN;
 	epoll_ctl(epollfd, EPOLL_CTL_ADD, wakeFd, &event);
@@ -893,7 +940,7 @@ void hdmi_cec::run()
 	std::array<struct epoll_event, EPOLL_MAX_EVENTS> events;
 
 	GetCECAddressInfo();
-	if (autoview_cec_activ && !Asleep())
+	if (autoview_cec_activ && Announcing())
 		ViewOn();
 
 	while (running)
@@ -907,7 +954,7 @@ void hdmi_cec::run()
 				if (::read(wakeFd, &count, sizeof(count)) < 0 && errno != EAGAIN)
 					hal_info(RED "[CEC] %s: reading the wake-up failed (%m)\n" NORMAL, __func__);
 				if (running)
-					Reconfigure();
+					HandleRequests();
 				continue;
 			}
 			if (events[i].events & EPOLLPRI)
@@ -1176,15 +1223,16 @@ void hdmi_cec::rc_sync(int fd)
 void hdmi_cec::send_key(unsigned char key, unsigned char destination)
 {
 	struct cec_message txmessage;
+	const unsigned char initiator = Initiator();
 	txmessage.destination = destination;
-	txmessage.initiator = logicalAddress;
+	txmessage.initiator = initiator;
 	txmessage.data[0] = CEC_OPCODE_USER_CONTROL_PRESSED;
 	txmessage.data[1] = key;
 	txmessage.length = 2;
 	SendCECMessage(txmessage, 1);
 
 	txmessage.destination = destination;
-	txmessage.initiator = logicalAddress;
+	txmessage.initiator = initiator;
 	txmessage.data[0] = CEC_OPCODE_USER_CONTROL_RELEASE;
 	txmessage.length = 1;
 	SendCECMessage(txmessage, 0);
@@ -1194,7 +1242,7 @@ void hdmi_cec::request_audio_status()
 {
 	struct cec_message txmessage;
 	txmessage.destination = audio_destination;
-	txmessage.initiator = logicalAddress;
+	txmessage.initiator = Initiator();
 	txmessage.data[0] = CEC_OPCODE_GIVE_AUDIO_STATUS;
 	txmessage.length = 1;
 	SendCECMessage(txmessage, 0);

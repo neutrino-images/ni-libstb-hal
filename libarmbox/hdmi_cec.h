@@ -90,14 +90,18 @@ class hdmi_cec : public OpenThreads::Thread
 		int wakeFd;	// eventfd the CEC thread waits on beside the device
 		void Wake();
 		/* guards standby, tv_off, active_source, other_source and tv_slept,
-		   which the CEC thread shares with the caller's thread, and what
-		   other threads hand to the CEC thread */
+		   which the CEC thread shares with the caller's thread, what other
+		   threads hand to the CEC thread, and logicalAddress, which only the
+		   CEC thread writes while it runs and other threads read to send */
 		OpenThreads::Mutex state_lock;
 		bool reconfigure;	// a new mode waits for the CEC thread
 		unsigned char requested_type;	// that mode
+		bool announce;	// the box woke and waits for the CEC thread to announce it
 		void ClaimLogicalAddress();
-		void Reconfigure();
+		void HandleRequests();
 		void ViewOn();
+		bool Announcing();
+		unsigned char Initiator();
 		bool Asleep();
 		bool TvOff();
 		unsigned char audio_destination;

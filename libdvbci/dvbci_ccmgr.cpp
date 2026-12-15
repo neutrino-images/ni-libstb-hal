@@ -559,9 +559,9 @@ static unsigned int element_get_buf(struct cc_ctrl_data *cc_data, uint8_t *dest,
 	return e->size;
 }
 
-static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest, unsigned int id)
+static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest, unsigned int room, unsigned int id)
 {
-	unsigned int len = element_get_buf(cc_data, &dest[3], id);
+	unsigned int len = element_get_buf(cc_data, NULL, id);
 
 	if (len == 0)
 	{
@@ -569,6 +569,15 @@ static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest,
 		return 0;
 	}
 
+	/* the module chooses the items and their number, and an item it sent
+	 * itself has the length the module gave it */
+	if (3 + len > room)
+	{
+		fprintf(stderr, "element %d of %u bytes does not fit the answer\n", id, len);
+		return 0;
+	}
+
+	element_get_buf(cc_data, &dest[3], id);
 	dest[0] = id;
 	dest[1] = len >> 8;
 	dest[2] = len;
@@ -739,15 +748,18 @@ static int sac_crypt(uint8_t *dst, const uint8_t *src, unsigned int len, const u
 static X509 *import_ci_certificates(struct cc_ctrl_data *cc_data, unsigned int id)
 {
 	struct cert_ctx *ctx = cc_data->cert_ctx;
+	/* the module sets the length of its certificates: decode the stored
+	 * element in place instead of copying it into a fixed buffer */
+	const uint8_t *der = element_get_ptr(cc_data, id);
+	unsigned int len = element_get_buf(cc_data, NULL, id);
 	X509 *cert;
-	uint8_t buf[2048];
-	unsigned int len;
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 
-	len = element_get_buf(cc_data, buf, id);
+	if (!der || !len)
+		return NULL;
 
-	cert = certificate_import_and_check(ctx, buf, len);
+	cert = certificate_import_and_check(ctx, der, len);
 	if (!cert)
 	{
 		printf("cannot read/verify DER cert\n");
@@ -1138,7 +1150,7 @@ static int data_get_loop(struct cc_ctrl_data *cc_data, const unsigned char *data
 	return pos;
 }
 
-static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, const unsigned char *data, unsigned int datalen, unsigned int items)
+static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, unsigned int room, const unsigned char *data, unsigned int datalen, unsigned int items)
 {
 	int dt_id;
 	unsigned int i;
@@ -1157,7 +1169,7 @@ static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, cons
 		printf("req element %d\n", dt_id);
 #endif
 		data_req_handle_new(cc_data, dt_id);    /* check if there is any action needed before we answer */
-		len = element_get_req(cc_data, dest, dt_id);
+		len = element_get_req(cc_data, dest, room, dt_id);
 		if (len == 0)
 		{
 			printf("cannot get element %d\n", dt_id);
@@ -1174,6 +1186,7 @@ static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, cons
 
 		pos += len;
 		dest += len;
+		room -= len;
 	}
 
 	return pos;
@@ -1277,7 +1290,7 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_data_req(eDVBCISlot *tslot,
 	dest[0] = id_bitmask;
 	dest[1] = dt_nr;
 
-	answ_len = data_req_loop(cc_data, &dest[2], &data[rp], len - rp, dt_nr);
+	answ_len = data_req_loop(cc_data, &dest[2], sizeof(dest) - 2, &data[rp], len - rp, dt_nr);
 	if (answ_len <= 0)
 	{
 		fprintf(stderr, "cannot req data\n");
@@ -1413,7 +1426,9 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_data_req(eDVBCISlot *ts
 	dest[pos++] = id_bitmask;
 	dest[pos++] = dt_nr;    /* dt_nbr */
 
-	answ_len = data_req_loop(cc_data, &dest[pos], &data[rp], len - rp, dt_nr);
+	/* ci_ccmgr_cc_sac_send() pads what follows the 8-byte header to whole
+	 * 16-byte blocks and appends the 16-byte MAC, in dest as well */
+	answ_len = data_req_loop(cc_data, &dest[pos], 8 + (sizeof(dest) - 8 - 16) / 16 * 16 - pos, &data[rp], len - rp, dt_nr);
 	if (answ_len <= 0)
 	{
 		fprintf(stderr, "cannot req data\n");

@@ -14,9 +14,10 @@
 
 extern int debuglevel;
 
-/* the pointer is only printed, never read: tell newer gcc so, which would
- * otherwise warn that 'this' may be used uninitialized in constructors */
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 10
+/* the pointer is only printed, never read: tell gcc so from version 11
+ * on, which knows the access mode none and would otherwise warn that
+ * 'this' may be used uninitialized in constructors */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
 #define HAL_PTR_NOT_READ __attribute__((access(none, 2)))
 #else
 #define HAL_PTR_NOT_READ

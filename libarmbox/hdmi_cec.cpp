@@ -1204,11 +1204,37 @@ void hdmi_cec::Receive(int what)
 				{
 					long code = translateKey(pressedkey);
 					hal_info(GREEN "[CEC] decoded key %s (%ld)\n" NORMAL, ToString((cec_user_control_code)pressedkey), code);
-					// power from the television's remote wakes the box, and does nothing while it is on
+					/* Power from the television's remote wakes the box. A
+					   television coming on sends Power On to the source it
+					   shows, also when the box woke it: the box announced
+					   itself then while the television and a receiver in front
+					   of the box were still starting, and a receiver that
+					   missed it stays on its own input. Awake, the box takes
+					   it as word that the television is on, so a request to
+					   sleep that its standby caused no longer holds, and as
+					   the source shown it announces itself again. */
 					if (code == KEY_POWER)
 					{
-						if (keypressed && Asleep())
-							Notify(VIDEO_HDMI_CEC_EVENT_POWER);
+						if (keypressed)
+						{
+							bool asleep, announce;
+							{
+								OpenThreads::ScopedLock<OpenThreads::Mutex> lock(state_lock);
+								asleep = standby;
+								const bool tv_on = !standby && rxmessage.initiator == CEC_LOG_ADDR_TV
+									&& pressedkey == CEC_USER_CONTROL_CODE_POWER_ON_FUNCTION;
+								if (tv_on)
+								{
+									tv_off = false;
+									tv_slept = false;
+								}
+								announce = tv_on && active_source;
+							}
+							if (asleep)
+								Notify(VIDEO_HDMI_CEC_EVENT_POWER);
+							else if (announce)
+								SendActiveSource();
+						}
 					}
 					else
 						handleCode(code, keypressed);

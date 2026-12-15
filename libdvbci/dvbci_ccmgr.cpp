@@ -67,7 +67,7 @@ static bool get_authdata(uint8_t *host_id, uint8_t *dhsk, uint8_t *akh, unsigned
 	get_authdata_filename(filename, sizeof(filename), slot);
 
 	fd = open(filename, O_RDONLY);
-	if (fd <= 0)
+	if (fd < 0)
 	{
 		fprintf(stderr, "cannot open %s\n", filename);
 		return false;
@@ -126,7 +126,7 @@ static bool write_authdata(unsigned int slot, const uint8_t *host_id, const uint
 	get_authdata_filename(filename, sizeof(filename), slot);
 
 	fd = open(filename, O_CREAT | O_WRONLY | O_TRUNC, S_IRUSR | S_IWUSR);
-	if (fd <= 0)
+	if (fd < 0)
 	{
 		printf("cannot open %s for writing - authdata not stored\n", filename);
 		return false;

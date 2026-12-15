@@ -173,10 +173,10 @@ int descrambler_set_pid(int index, int enable, int pid)
 
 bool descrambler_open(void)
 {
-	if (desc_fd > 0)
+	if (desc_fd >= 0)
 		return true;
 	desc_fd = open(descrambler_filename, O_RDWR | O_NONBLOCK);
-	if (desc_fd <= 0)
+	if (desc_fd < 0)
 	{
 		printf("cannot open %s\n", descrambler_filename);
 		return false;
@@ -201,6 +201,6 @@ void descrambler_close(void)
 void descrambler_deinit(void)
 {
 	desc_user_count--;
-	if (desc_user_count <= 0 && desc_fd > 0)
+	if (desc_user_count <= 0 && desc_fd >= 0)
 		descrambler_close();
 }

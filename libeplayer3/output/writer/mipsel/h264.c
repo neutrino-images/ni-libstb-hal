@@ -194,7 +194,6 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 	int32_t ret = -100;
 	if (data)
 	{
-		unsigned char tmp[2048];
 		unsigned int tmp_len = 0;
 
 		h264_printf(10, "H264 have codec data..!\n");
@@ -208,8 +207,12 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 			unsigned int num_pps = 0;
 			unsigned int cd_pos = 6;
 			unsigned int n = 0;
+			/* each entry grows by 2 bytes, its 16 bit length becoming a
+			 * start code, and there are at most 31 SPS and 255 PPS */
+			unsigned int tmp_size = cd_len + 2 * (0x1f + 0xff);
+			unsigned char *tmp = malloc(tmp_size);
 
-			ret = 0;
+			ret = tmp ? 0 : -6;
 			for (n = 0; n < num_sps && ret == 0; n++)
 			{
 				unsigned int len;
@@ -220,7 +223,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 				}
 				len = (data[cd_pos] << 8) | data[cd_pos + 1];
 				cd_pos += 2;
-				if (cd_len < cd_pos + len || tmp_len + sizeof(Head) + len > sizeof(tmp))
+				if (cd_len < cd_pos + len || tmp_len + sizeof(Head) + len > tmp_size)
 				{
 					ret = -2;
 					break;
@@ -280,7 +283,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 				}
 				len = (data[cd_pos] << 8) | data[cd_pos + 1];
 				cd_pos += 2;
-				if (cd_len < cd_pos + len || tmp_len + sizeof(Head) + len > sizeof(tmp))
+				if (cd_len < cd_pos + len || tmp_len + sizeof(Head) + len > tmp_size)
 				{
 					ret = -4;
 					break;
@@ -297,8 +300,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 
 			if (ret == 0)
 			{
-				CodecData = malloc(tmp_len);
-				memcpy(CodecData, tmp, tmp_len);
+				CodecData = tmp;
 				CodecDataLen = tmp_len;
 
 				*NalLength = (data[4] & 0x03) + 1;
@@ -307,6 +309,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 			else
 			{
 				h264_printf(10, "codec_data too short(%d): %u SPS, %u PPS, size %u\n", -ret, num_sps, num_pps, cd_len);
+				free(tmp);
 			}
 		}
 		else if (cd_len <= 7)

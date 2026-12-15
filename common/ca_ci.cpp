@@ -1173,7 +1173,7 @@ cCA::cCA(int Slots)
 		ioctl(slot->fd, 0);
 		usleep(200000);
 		/* create a thread for each slot */
-		if (slot->fd > 0)
+		if (slot->fd >= 0)
 		{
 			if (pthread_create(&slot->slot_thread, 0, execute_thread, (void *)slot))
 			{
@@ -1530,14 +1530,14 @@ FROM_FIRST:
 bool cCA::SendCaPMT(eDVBCISlot *slot)
 {
 	printf("%s -> %s\n", FILENAME, __func__);
-	if (slot->fd > 0)
+	if (slot->fd >= 0)
 	{
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 		setInputSource(slot, true);
 #endif
 		setSource(slot);
 	}
-	if ((slot->fd > 0) && (slot->camIsReady))
+	if ((slot->fd >= 0) && (slot->camIsReady))
 	{
 		if (slot->hasCAManager)
 		{
@@ -1600,7 +1600,7 @@ SlotIt cCA::GetSlot(unsigned int slot)
 bool cCA::SendNullPMT(eDVBCISlot *slot)
 {
 	printf("%s > %s >**\n", FILENAME, __func__);
-	if ((slot->fd > 0) && (slot->camIsReady) && (slot->hasCAManager))
+	if ((slot->fd >= 0) && (slot->camIsReady) && (slot->hasCAManager))
 	{
 		slot->camgrSession->sendSPDU(0x90, 0, 0, NullPMT, 50);
 	}

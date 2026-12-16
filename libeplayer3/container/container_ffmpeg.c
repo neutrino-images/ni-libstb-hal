@@ -179,6 +179,8 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
 static int32_t container_ffmpeg_get_length(Context_t *context, int64_t *length);
 static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts);
 static int64_t doCalcPts(int64_t start_time, const AVRational time_base, int64_t pts);
+static void pcmAnalysisFeed(uint32_t cAVIdx, AVStream *stream, AVPacket *pkt);
+static void pcmAnalysisReset(void);
 void LinuxDvbBuffSetStamp(void *stamp);
 static int32_t container_ffmpeg_stop(Context_t *context);
 static void container_ffmpeg_release(void);
@@ -1262,6 +1264,102 @@ static int read_hls_playlist_info(const char *url, uint32_t timeout_ms, HlsPlayl
 	return info->found;
 }
 
+/* A second decoder for the PCM tap (output.h): the packets of an audio
+ * track the box's decoder plays (MP3, AAC, AC3 ...) decoded once more, mono
+ * S16 to eplayer3_pcm_tap with their PTS; nothing of it is played. Only on
+ * the FFMPEG thread. */
+static AVStream *anaStream = NULL;
+static AVCodecContext *anaCtx = NULL;
+static AVFrame *anaFrame = NULL;
+static int16_t *anaBuf = NULL;
+static int anaBufLen = 0;
+
+static void pcmAnalysisReset(void)
+{
+	if (anaCtx)
+		avcodec_free_context(&anaCtx);
+	if (anaFrame)
+		av_frame_free(&anaFrame);
+	av_freep(&anaBuf);
+	anaBufLen = 0;
+	anaStream = NULL;
+}
+
+static float anaSample(const AVFrame *f, int ch, int channels, int i)
+{
+	switch (f->format)
+	{
+		case AV_SAMPLE_FMT_FLTP: return ((const float *)f->extended_data[ch])[i];
+		case AV_SAMPLE_FMT_FLT:  return ((const float *)f->data[0])[i * channels + ch];
+		case AV_SAMPLE_FMT_S16P: return ((const int16_t *)f->extended_data[ch])[i] / 32768.f;
+		case AV_SAMPLE_FMT_S16:  return ((const int16_t *)f->data[0])[i * channels + ch] / 32768.f;
+		case AV_SAMPLE_FMT_S32P: return ((const int32_t *)f->extended_data[ch])[i] / 2147483648.f;
+		case AV_SAMPLE_FMT_S32:  return ((const int32_t *)f->data[0])[i * channels + ch] / 2147483648.f;
+		default: return 0;
+	}
+}
+
+static void pcmAnalysisFeed(uint32_t cAVIdx, AVStream *stream, AVPacket *pkt)
+{
+#if (LIBAVFORMAT_VERSION_MAJOR > 57) || ((LIBAVFORMAT_VERSION_MAJOR == 57) && (LIBAVFORMAT_VERSION_MINOR > 32))
+	if (!stream || !pkt || !pkt->data || pkt->size <= 0)
+		return;
+	if (stream != anaStream)
+	{
+		pcmAnalysisReset();
+		anaStream = stream; /* also when it fails: tried once per track */
+		const AVCodec *codec = avcodec_find_decoder(get_codecpar(stream)->codec_id);
+		if (!codec || !(anaCtx = avcodec_alloc_context3(codec)) ||
+			avcodec_parameters_to_context(anaCtx, get_codecpar(stream)) < 0 ||
+			avcodec_open2(anaCtx, codec, NULL) < 0 || !(anaFrame = av_frame_alloc()))
+		{
+			hal_info("[container_ffmpeg] PCM tap: no decoder for %s\n", avcodec_get_name(get_codecpar(stream)->codec_id));
+			if (anaCtx)
+				avcodec_free_context(&anaCtx);
+			return;
+		}
+		anaCtx->pkt_timebase = stream->time_base;
+	}
+	if (!anaCtx || avcodec_send_packet(anaCtx, pkt) < 0)
+		return;
+	while (avcodec_receive_frame(anaCtx, anaFrame) == 0)
+	{
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+		int channels = anaFrame->ch_layout.nb_channels;
+#else
+		int channels = anaFrame->channels;
+#endif
+		int n = anaFrame->nb_samples;
+		if (channels > 0 && n > 0 && anaFrame->sample_rate > 0)
+		{
+			if (n > anaBufLen)
+			{
+				av_freep(&anaBuf);
+				anaBuf = av_malloc(n * sizeof(int16_t));
+				anaBufLen = anaBuf ? n : 0;
+			}
+			if (anaBuf)
+			{
+				for (int i = 0; i < n; i++)
+				{
+					float v = 0;
+					for (int c = 0; c < channels; c++)
+						v += anaSample(anaFrame, c, channels, i);
+					v /= channels;
+					anaBuf[i] = (int16_t)(v > 1 ? 32767 : v < -1 ? -32768 : v * 32767);
+				}
+				PcmTap_t tap = eplayer3_pcm_tap;
+				if (tap)
+					tap((const uint8_t *)anaBuf, n * sizeof(int16_t), calcPts(cAVIdx, stream, anaFrame->best_effort_timestamp), anaFrame->sample_rate, 1);
+			}
+		}
+		av_frame_unref(anaFrame);
+	}
+#else
+	(void)cAVIdx; (void)stream; (void)pkt;
+#endif
+}
+
 static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts)
 {
 	if (!stream || pts == (int64_t)AV_NOPTS_VALUE)
@@ -1838,6 +1936,12 @@ static void FFMPEGThread(Context_t *context)
 					}
 				}
 
+				/* sound alone that goes to the decoder undecoded (MP3, AAC,
+				   AC3 ...): decoded once more, only for the PCM tap */
+				if (eplayer3_pcm_tap && !videoTrack && !audioTrack->inject_raw_pcm && !audioTrack->inject_as_pcm &&
+					!context->playback->BackWard)
+					pcmAnalysisFeed(cAVIdx, audioTrack->stream, &packet);
+
 				/* output decision: raw vs encoded pcm */
 				ffmpeg_printf(200, "AudioTrack index = %d\n", pid);
 				if (audioTrack->inject_raw_pcm == 1)
@@ -2284,6 +2388,8 @@ static void FFMPEGThread(Context_t *context)
 	{
 		swr_free(&swr);
 	}
+
+	pcmAnalysisReset();
 
 	if (decoded_frame)
 	{
@@ -5082,7 +5188,7 @@ static int32_t Command(Context_t *context, ContainerCmd_t command, void *argumen
 	return ret;
 }
 
-static char *FFMPEG_Capabilities[] = {"aac", "avi", "mkv", "mp4", "ts", "mov", "flv", "flac", "mp3", "mpg", "m2ts", "vob", "evo", "wmv", "wma", "asf", "mp2", "m4v", "m4a", "fla", "divx", "dat", "mpeg", "trp", "mts", "vdr", "ogg", "wav", "wtv", "asx", "mvi", "png", "jpg", "jpeg", "ra", "ram", "rm", "3gp", "amr", "rmvb", "rm", "webm", "opus", "m3u8", "mpd", NULL };
+static char *FFMPEG_Capabilities[] = {"aac", "avi", "mkv", "mp4", "ts", "mov", "flv", "flac", "mp3", "mpg", "m2ts", "vob", "evo", "wmv", "wma", "asf", "mp2", "m4v", "m4a", "fla", "divx", "dat", "mpeg", "trp", "mts", "vdr", "ogg", "wav", "wtv", "asx", "mvi", "png", "jpg", "jpeg", "ra", "ram", "rm", "3gp", "amr", "rmvb", "rm", "webm", "opus", "m3u8", "mpd", "mka", "oga", "ac3", "eac3", "dts", NULL };
 
 Container_t FFMPEGContainer =
 {

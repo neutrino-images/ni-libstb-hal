@@ -86,6 +86,8 @@
 #define CEC_HDMIDEV "/dev/hdmi_cec"
 #if BOXMODEL_H7
 #define RC_DEVICE "/dev/input/event2"
+#elif BOXMODEL_OSMINI4K || BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
+#define RC_DEVICE "/dev/input/event0"
 #else
 #define RC_DEVICE "/dev/input/event1"
 #endif
@@ -875,7 +877,7 @@ long hdmi_cec::translateKey(unsigned char code)
 		case CEC_USER_CONTROL_CODE_PAUSE:
 			key = KEY_PLAYPAUSE;
 			break;
-#elif BOXMODEL_HD51 || BOXMODEL_BRE2ZE4K || BOXMODEL_H7 || BOXMODEL_PROTEK4K || BOXMODEL_HD60 || BOXMODEL_HD61 || BOXMODEL_MULTIBOX || BOXMODEL_MULTIBOXSE
+#elif BOXMODEL_HD51 || BOXMODEL_BRE2ZE4K || BOXMODEL_H7 || BOXMODEL_PROTEK4K || BOXMODEL_HD60 || BOXMODEL_HD61 || BOXMODEL_MULTIBOX || BOXMODEL_MULTIBOXSE || BOXMODEL_OSMINI4K || BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
 		// one key for both on the remotes of these boxes, and neutrino binds it to both
 		case CEC_USER_CONTROL_CODE_PLAY:
 		case CEC_USER_CONTROL_CODE_PAUSE:

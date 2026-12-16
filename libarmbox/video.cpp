@@ -618,7 +618,7 @@ int cVideo::setAspectRatio(int aspect, int mode)
 {
 	static const char *a[] = { "n/a", "4:3", "14:9", "16:9" };
 //	static const char *m[] = { "panscan", "letterbox", "bestfit", "nonlinear", "(unset)" };
-#if BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
+#if BOXMODEL_OSMINI4K || BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
 	static const char *m[] = { "letterbox", "panscan", "scale", "(unset)", "(unset)" };
 #else
 	static const char *m[] = { "letterbox", "panscan", "bestfit", "nonlinear", "(unset)" };
@@ -640,7 +640,7 @@ int cVideo::setAspectRatio(int aspect, int mode)
 
 	if (mode == -1)
 		return 0;
-#if BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
+#if BOXMODEL_OSMINI4K || BOXMODEL_OSMIO4K || BOXMODEL_OSMIO4KPLUS
 	hal_debug("%s: /proc/stb/video/policy2 -> %s\n", __func__, m[mo]);
 	n = proc_put("/proc/stb/video/policy2", m[mo], strlen(m[mo]));
 #else

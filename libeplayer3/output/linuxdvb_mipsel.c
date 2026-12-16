@@ -81,6 +81,7 @@ bool isBufferedOutput = false;
 
 /* decoded PCM to an outside sink (output.h); open while sinkRate > 0 */
 PcmSink_t *eplayer3_pcm_sink = NULL;
+PcmTap_t eplayer3_pcm_tap = NULL;
 static PcmSink_t *sink = NULL; /* the one in use, also when the global changes */
 static int sinkRate = 0, sinkChannels = 0;
 static int64_t sinkEnd = -1; /* 90 kHz: the end of what was written */
@@ -1102,6 +1103,14 @@ static int Write(Context_t *context, void *_out)
 	{
 		char *Encoding = NULL;
 		context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
+
+		PcmTap_t tap = eplayer3_pcm_tap;
+		if (tap && Encoding && !strcmp(Encoding, "A_IPCM") && out->extralen >= sizeof(pcmPrivateData_t))
+		{
+			const pcmPrivateData_t *pd = (const pcmPrivateData_t *)out->extradata;
+			if (pd->bits_per_coded_sample == 16 && pd->channels > 0 && pd->sample_rate > 0)
+				tap(out->data, out->len, out->pts, pd->sample_rate, pd->channels);
+		}
 
 		/* without the mutex: the sink blocks while it is full */
 		if (sinkWrite(out, Encoding))

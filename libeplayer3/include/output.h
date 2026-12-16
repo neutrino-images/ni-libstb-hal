@@ -114,4 +114,10 @@ typedef struct PcmSink_s
 
 extern PcmSink_t *eplayer3_pcm_sink;
 
+/* A look at decoded PCM (A_IPCM: interleaved native S16) as it is written,
+ * to the sink or the audio decoder alike (a spectrum, levels). pts: 90 kHz
+ * of the first sample. Called on the writing thread: copy and return. */
+typedef void (*PcmTap_t)(const uint8_t *data, uint32_t len, int64_t pts, int rate, int channels);
+extern PcmTap_t eplayer3_pcm_tap;
+
 #endif

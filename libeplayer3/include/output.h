@@ -97,4 +97,21 @@ typedef struct OutputHandler_s
 	int32_t (* Command)(Context_t *, OutputCmd_t, void *);
 } OutputHandler_t;
 
+/* Decoded PCM (A_IPCM: interleaved native S16) to an outside sink instead of
+ * the audio decoder, for boxes whose decoder takes no PCM (HiSilicon hd6x).
+ * Set by the program before playing; NULL: the audio decoder, as always.
+ * write blocks while the sink is full; the position of such a playback is
+ * the end of what was written less the sink's delay. */
+typedef struct PcmSink_s
+{
+	int  (*open)(int rate, int channels);               /* 0: ok */
+	int  (*write)(const uint8_t *data, uint32_t len);   /* bytes; < 0 error */
+	void (*pause)(int on);
+	void (*clear)(void);                                /* a jump: drop what waits */
+	void (*close)(void);
+	int  (*delay)(void);                                /* ms written but not heard yet */
+} PcmSink_t;
+
+extern PcmSink_t *eplayer3_pcm_sink;
+
 #endif

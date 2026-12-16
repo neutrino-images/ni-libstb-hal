@@ -38,6 +38,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <poll.h>
+#include <time.h>
 
 #include "bcm_ioctls.h"
 
@@ -47,6 +48,7 @@
 #include "writer.h"
 #include "misc.h"
 #include "pes.h"
+#include "pcm.h"
 
 /* ***************************** */
 /* Makros/Constants              */
@@ -76,6 +78,111 @@ static struct DVBApiVideoInfo_s videoInfo = {-1, -1, -1, -1, -1};
 
 unsigned long long int sCURRENT_PTS = 0;
 bool isBufferedOutput = false;
+
+/* decoded PCM to an outside sink (output.h); open while sinkRate > 0 */
+PcmSink_t *eplayer3_pcm_sink = NULL;
+static PcmSink_t *sink = NULL; /* the one in use, also when the global changes */
+static int sinkRate = 0, sinkChannels = 0;
+static int64_t sinkEnd = -1; /* 90 kHz: the end of what was written */
+
+/* A clock for audio only files the decoders give no PTS for (HiSilicon
+ * hd6x: 0 from both for MP3 and PCM; the end of file waits for the PTS
+ * to reach the last one written, buff_ffmpeg.c): the first audio PTS
+ * written plus the time played since, at most the last one written. */
+static int64_t swClockFirst = -1, swClockLast = -1; /* 90 kHz */
+static int64_t swClockPlayed = 0;                    /* us, before swClockSince */
+static int64_t swClockSince = -1;                    /* us, -1: paused or not started */
+
+static int64_t swClockNow(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* restart: a new play or a jump; run: playing (1) or paused (0) */
+static void swClockReset(int run)
+{
+	swClockFirst = swClockLast = -1;
+	swClockPlayed = 0;
+	swClockSince = run ? swClockNow() : -1;
+}
+
+static void swClockRun(int run)
+{
+	if (!run && swClockSince >= 0)
+	{
+		swClockPlayed += swClockNow() - swClockSince;
+		swClockSince = -1;
+	}
+	else if (run && swClockSince < 0)
+		swClockSince = swClockNow();
+}
+
+static void swClockWritten(int64_t pts)
+{
+	if (pts < 0 || pts == INVALID_PTS_VALUE)
+		return;
+	if (swClockFirst < 0)
+		swClockFirst = pts;
+	if (pts > swClockLast)
+		swClockLast = pts;
+}
+
+static unsigned long long int swClockPts(void)
+{
+	if (sink && sinkRate && sinkEnd > 0)
+	{
+		int64_t pts = sinkEnd - (int64_t)sink->delay() * 90;
+		return (unsigned long long int)(pts > 0 ? pts : 0);
+	}
+	if (swClockFirst < 0)
+		return 0;
+	int64_t us = swClockPlayed + (swClockSince >= 0 ? swClockNow() - swClockSince : 0);
+	int64_t pts = swClockFirst + us * 9 / 100;
+	return (unsigned long long int)(pts < swClockLast ? pts : swClockLast);
+}
+
+/* decoded PCM to an outside sink (output.h); open while sinkRate > 0 */
+
+static void sinkClose(void)
+{
+	if (sink && sinkRate)
+		sink->close();
+	sink = NULL;
+	sinkRate = sinkChannels = 0;
+	sinkEnd = -1;
+}
+
+/* 1: handled by the sink */
+static int sinkWrite(const AudioVideoOut_t *out, const char *encoding)
+{
+	if (!eplayer3_pcm_sink || !encoding || strcmp(encoding, "A_IPCM") || out->extralen < sizeof(pcmPrivateData_t))
+		return 0;
+	const pcmPrivateData_t *pd = (const pcmPrivateData_t *)out->extradata;
+	if (pd->bits_per_coded_sample != 16)
+		return 0;
+	if (sink != eplayer3_pcm_sink || sinkRate != pd->sample_rate || sinkChannels != pd->channels)
+	{
+		sinkClose();
+		if (eplayer3_pcm_sink->open(pd->sample_rate, pd->channels))
+		{
+			linuxdvb_err("PCM sink: %d Hz, %d channels not taken\n", pd->sample_rate, pd->channels);
+			return 0;
+		}
+		sink = eplayer3_pcm_sink;
+		sinkRate = pd->sample_rate;
+		sinkChannels = pd->channels;
+	}
+	swClockWritten(out->pts);
+	if (out->pts != INVALID_PTS_VALUE)
+		sinkEnd = out->pts + (int64_t)out->len / (2 * sinkChannels) * 90000 / sinkRate;
+	if (sink->write(out->data, out->len) < 0)
+	{
+		linuxdvb_err("PCM sink: write failed\n");
+	}
+	return 1;
+}
 
 pthread_mutex_t LinuxDVBmutex;
 
@@ -238,6 +345,8 @@ int LinuxDvbClose(Context_t *context, char *type)
 	 * set default values for us (speed and so on).
 	 */
 	LinuxDvbStop(context, type);
+	if (audio)
+		sinkClose();
 
 	getLinuxDVBMutex();
 
@@ -268,6 +377,9 @@ int LinuxDvbPlay(Context_t *context, char *type)
 	uint8_t audio = !strcmp("audio", type);
 
 	linuxdvb_printf(10, "v%d a%d\n", video, audio);
+
+	if (audio)
+		swClockReset(1);
 
 	if (video && videofd != -1)
 	{
@@ -370,6 +482,9 @@ int LinuxDvbStop(Context_t *context __attribute__((unused)), char *type)
 
 	linuxdvb_printf(10, "v%d a%d\n", video, audio);
 
+	if (audio && sink)
+		sink->clear(); /* a write waiting in the sink returns */
+
 	/* The writer holds the mutex while it is in write(), which blocks as long
 	   as the decoder takes nothing (frozen or stalled). Clear the buffers
 	   before taking the mutex: that write returns, the writer sees
@@ -430,6 +545,13 @@ int LinuxDvbPause(Context_t *context __attribute__((unused)), char *type)
 
 	getLinuxDVBMutex();
 
+	if (audio)
+	{
+		swClockRun(0);
+		if (sink && sinkRate)
+			sink->pause(1);
+	}
+
 	if (video && videofd != -1)
 	{
 		if (ioctl(videofd, VIDEO_FREEZE, NULL) == -1)
@@ -460,6 +582,13 @@ int LinuxDvbContinue(Context_t *context __attribute__((unused)), char *type)
 	uint8_t audio = !strcmp("audio", type);
 
 	linuxdvb_printf(10, "v%d a%d\n", video, audio);
+
+	if (audio)
+	{
+		swClockRun(1);
+		if (sink && sinkRate)
+			sink->pause(0);
+	}
 
 	if (video && videofd != -1)
 	{
@@ -622,6 +751,14 @@ int LinuxDvbClear(Context_t *context __attribute__((unused)), char *type)
 
 	linuxdvb_printf(10, "LinuxDvbClear v%d a%d\n", video, audio);
 
+	if (audio) /* a jump: the next audio written sets the clock */
+	{
+		swClockReset(swClockSince >= 0);
+		if (sink && sinkRate)
+			sink->clear();
+		sinkEnd = -1;
+	}
+
 	if ((video && videofd != -1) || (audio && audiofd != -1))
 	{
 		getLinuxDVBMutex();
@@ -658,13 +795,14 @@ int LinuxDvbPts(Context_t *context __attribute__((unused)), unsigned long long i
 	linuxdvb_printf(50, "\n");
 
 	// GET_PTS is immutable call, so it can be done in parallel to other requests
-	if (videofd > -1 && !ioctl(videofd, VIDEO_GET_PTS, (void *)&sCURRENT_PTS))
+	if (videofd > -1)
 	{
-		ret = cERR_LINUXDVB_NO_ERROR;
-	}
-	else
-	{
-		linuxdvb_err("VIDEO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
+		if (ioctl(videofd, VIDEO_GET_PTS, (void *)&sCURRENT_PTS))
+			linuxdvb_err("VIDEO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
+		// a video decoder without a stream may answer 0 (audio only files):
+		// then the audio decoder's
+		else if (sCURRENT_PTS)
+			ret = cERR_LINUXDVB_NO_ERROR;
 	}
 
 	if (ret != cERR_LINUXDVB_NO_ERROR)
@@ -679,9 +817,10 @@ int LinuxDvbPts(Context_t *context __attribute__((unused)), unsigned long long i
 		}
 	}
 
-	if (ret != cERR_LINUXDVB_NO_ERROR)
+	if (ret != cERR_LINUXDVB_NO_ERROR || !sCURRENT_PTS)
 	{
-		sCURRENT_PTS = 0;
+		sCURRENT_PTS = swClockPts();
+		ret = sCURRENT_PTS ? cERR_LINUXDVB_NO_ERROR : ret;
 	}
 
 	*((unsigned long long int *)pts) = (unsigned long long int)sCURRENT_PTS;
@@ -961,10 +1100,14 @@ static int Write(Context_t *context, void *_out)
 	}
 	else if (audio)
 	{
-		getLinuxDVBMutex();
-
 		char *Encoding = NULL;
 		context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
+
+		/* without the mutex: the sink blocks while it is full */
+		if (sinkWrite(out, Encoding))
+			return cERR_LINUXDVB_NO_ERROR;
+
+		getLinuxDVBMutex();
 
 		linuxdvb_printf(20, "Encoding = %s\n", Encoding);
 
@@ -983,6 +1126,7 @@ static int Write(Context_t *context, void *_out)
 		}
 		else
 		{
+			swClockWritten(out->pts);
 			call.fd             = audiofd;
 			call.data           = out->data;
 			call.len            = out->len;

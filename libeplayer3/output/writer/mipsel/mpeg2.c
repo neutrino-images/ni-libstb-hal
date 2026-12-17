@@ -158,7 +158,7 @@ static int writeData(WriterAVCallData_t *call)
 				{
 					pos += 1;
 					++sheader_data_len;
-					if (pos + 2 > data_len)
+					if (pos + 3 > data_len) /* memcmp below reads 3 bytes */
 					{
 						ok = false;
 						break;
@@ -182,7 +182,7 @@ static int writeData(WriterAVCallData_t *call)
 				{
 					pos += 1;
 					++sheader_data_len;
-					if (pos + 2 > data_len)
+					if (pos + 3 > data_len) /* memcmp below reads 3 bytes */
 					{
 						ok = false;
 						break;
@@ -222,7 +222,7 @@ static int writeData(WriterAVCallData_t *call)
 			codec_data_size = call->private_size;
 		}
 
-		while ((unsigned)pos <= data_len - 4)
+		while (data_len >= 4 && (unsigned)pos <= data_len - 4)
 		{
 			if (memcmp(&data[pos], "\x00\x00\x01\xb8", 4)) /* find group start code */
 			{

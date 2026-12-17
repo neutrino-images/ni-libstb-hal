@@ -208,6 +208,8 @@ static int PlaybackOpen(Context_t *context, PlayFiles_t *pFiles)
 			// mms is in reality called rtsp, and ffmpeg expects this
 			int len = strlen(uri) + 2;
 			char *tUri = (char *)malloc(strlen(uri) + 2);
+			if (!tUri)
+				return cERR_PLAYBACK_ERROR;
 			snprintf(tUri, len, "rtsp%s", uri + 3);
 			free(context->playback->uri);
 			context->playback->uri = tUri;
@@ -438,7 +440,8 @@ static int32_t PlaybackStop(Context_t *context)
 
 	PlaybackDieNow(1);
 
-	context->playback->stamp = (void *) -1;
+	if (context && context->playback)
+		context->playback->stamp = (void *) -1;
 
 	if (context && context->playback && context->playback->isPlaying)
 	{
@@ -511,7 +514,8 @@ static int32_t PlaybackTerminate(Context_t *context)
 	}
 	else
 	{
-		playback_err("%p %p %d\n", context, context->playback, context->playback->isPlaying);
+		playback_err("%p %p %d\n", context, context ? context->playback : NULL,
+			context && context->playback ? context->playback->isPlaying : -1);
 
 		/* fixme: konfetti: we should return an error here but this seems to be a condition which
 		 * can happen and is not a real error, which leads to a dead neutrino. should investigate

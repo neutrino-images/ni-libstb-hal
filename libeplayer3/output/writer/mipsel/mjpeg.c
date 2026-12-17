@@ -106,7 +106,7 @@ static int writeDataBCMV(WriterAVCallData_t *call)
 	if (payload_len > 0x8008)
 		payload_len = 0x8008;
 	int offs = 0;
-	int bytes = payload_len - 10 - 8;
+	int bytes = payload_len - (pes_header_len - 6); /* 5 bytes less without a PTS */
 	UpdatePesHeaderPayloadSize(PesHeader, payload_len);
 	// pes header
 

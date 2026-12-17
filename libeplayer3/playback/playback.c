@@ -676,6 +676,7 @@ static int32_t PlaybackSeek(Context_t *context, int64_t *pos, uint8_t absolute)
 
 	if (context->playback->isPlaying && !context->playback->isForwarding && !context->playback->BackWard && !context->playback->SlowMotion && !context->playback->isPaused)
 	{
+		void *old_stamp = context->playback->stamp;
 		context->playback->isSeeking = 1;
 		/* We changing current stamp, so all frames with old stamps will be skipped
 		 * Without this there could be situation when the ffmpeg thread is
@@ -683,15 +684,29 @@ static int32_t PlaybackSeek(Context_t *context, int64_t *pos, uint8_t absolute)
 		 * data from the old position were written
 		 */
 		stamp += 1;
-		context->playback->stamp = (void *)stamp;
-		context->output->Command(context, OUTPUT_CLEAR, NULL);
+		__atomic_store_n(&context->playback->stamp, (void *)(uintptr_t)stamp, __ATOMIC_SEQ_CST);
+		/* the seek is queued before the clear: a relative seek reads the
+		 * position from the decoders before they are emptied, and a seek
+		 * the container refuses leaves them alone. The play thread waits
+		 * while isSeeking is set, so it takes the seek after the clear. */
+		int32_t res;
 		if (absolute)
 		{
-			context->container->selectedContainer->Command(context, CONTAINER_SEEK_ABS, pos);
+			res = context->container->selectedContainer->Command(context, CONTAINER_SEEK_ABS, pos);
 		}
 		else
 		{
-			context->container->selectedContainer->Command(context, CONTAINER_SEEK, pos);
+			res = context->container->selectedContainer->Command(context, CONTAINER_SEEK, pos);
+		}
+		if (res == 0)
+		{
+			context->output->Command(context, OUTPUT_CLEAR, NULL);
+		}
+		else
+		{
+			__atomic_store_n(&context->playback->stamp, old_stamp, __ATOMIC_SEQ_CST);
+			playback_err("seek refused\n");
+			ret = cERR_PLAYBACK_ERROR;
 		}
 		context->playback->isSeeking = 0;
 	}

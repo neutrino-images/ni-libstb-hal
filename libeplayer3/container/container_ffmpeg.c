@@ -6170,30 +6170,37 @@ static int getMetadataLocked(Context_t *context, char ***p)
 		return cERR_CONTAINER_FFMPEG_ERR;
 	}
 	pp = *p;
+	/* The demuxer may add to the dictionaries while they are read here:
+	 * never more pairs than were counted, the last one stays free for
+	 * the end of the list. */
+	psize -= 1;
 
 	if (avContextTab[0]->metadata)
-		while ((tag = av_dict_get(avContextTab[0]->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
+		while (psize > 0 && (tag = av_dict_get(avContextTab[0]->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
 		{
 			*pp++ = strdup(tag->key);
 			*pp++ = strdup(tag->value);
+			psize -= 1;
 		}
 
 	if (videoTrack)
 	{
 		tag = NULL;
-		while ((tag = av_dict_get(((AVStream *)(videoTrack->stream))->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
+		while (psize > 0 && (tag = av_dict_get(((AVStream *)(videoTrack->stream))->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
 		{
 			*pp++ = strdup(tag->key);
 			*pp++ = strdup(tag->value);
+			psize -= 1;
 		}
 	}
 	if (audioTrack)
 	{
 		tag = NULL;
-		while ((tag = av_dict_get(((AVStream *)(audioTrack->stream))->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
+		while (psize > 0 && (tag = av_dict_get(((AVStream *)(audioTrack->stream))->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)))
 		{
 			*pp++ = strdup(tag->key);
 			*pp++ = strdup(tag->value);
+			psize -= 1;
 		}
 	}
 	*pp++ = NULL;

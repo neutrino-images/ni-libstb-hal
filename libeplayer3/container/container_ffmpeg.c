@@ -1825,6 +1825,65 @@ static void hlsHandOver(Context_t *context, Track_t *track, AVStream *stream, in
 	}
 }
 
+static const char *hlsKindName(int kind)
+{
+	return kind == HLS_TL_VIDEO ? "video" : "audio";
+}
+
+/* Log what the timeline module made of a packet: only hand-overs and
+ * changes of the timeline, so a stream without discontinuity stays quiet. */
+static void hlsLogRoute(int kind, uint32_t cAVIdx, AVStream *stream, int verdict, const HlsTimelineResult_t *res)
+{
+	const char *event = NULL;
+
+	if (verdict == HLS_TL_DROP && !res->events)
+	{
+		if (hls_ad_debug_enabled() > 1)
+		{
+			hls_ad_debug_log("[hls-ad-debug] drop type=%s ctx=%d stream=%d\n", hlsKindName(kind), (int)cAVIdx, stream->index);
+		}
+		return;
+	}
+
+	if (verdict == HLS_TL_IGNORE || !res->events)
+	{
+		return;
+	}
+
+	if (res->events & HLS_TL_EV_HANDOVER)
+	{
+		hls_ad_debug_log("[hls-ad-debug] handover type=%s ctx=%d old_stream=%d new_stream=%d codec=%d size=%dx%d rate=%d\n",
+			hlsKindName(kind), (int)cAVIdx, res->prev_stream, stream->index,
+			(int)get_codecpar(stream)->codec_id,
+			get_codecpar(stream)->width, get_codecpar(stream)->height,
+			get_codecpar(stream)->sample_rate);
+	}
+
+	if (res->events & HLS_TL_EV_OPENED)
+	{
+		event = "open";
+	}
+	else if (res->events & HLS_TL_EV_SKIP)
+	{
+		event = "skip";
+	}
+	else if (res->events & HLS_TL_EV_FOLLOWED)
+	{
+		event = "follow";
+	}
+	else if (res->events & HLS_TL_EV_GAP)
+	{
+		event = "gap";
+	}
+
+	if (event)
+	{
+		hls_ad_debug_log("[hls-ad-debug] timeline event=%s type=%s ctx=%d stream=%d timeline=%u in=%" PRId64 " out=%" PRId64 " offset=%" PRId64 " gap=%" PRId64 "\n",
+			event, hlsKindName(kind), (int)cAVIdx, stream->index, res->timeline,
+			res->in, res->out, res->offset, res->gap);
+	}
+}
+
 /* Set up an audio track and start the audio decoder for a stream that
  * came up after the open. Only for an input that had no sound to begin
  * with, as when it was opened inside a section without any: the output
@@ -1851,6 +1910,11 @@ static Track_t *hlsStartLateAudio(Context_t *context, uint32_t cAVIdx, AVStream 
 	updateTracksLocked(context, context->playback->uri, 0);
 
 	context->manager->audio->Command(context, MANAGER_GET_TRACK, &track);
+	if (hls_ad_debug_enabled())
+	{
+		hls_ad_debug_log("[hls-ad-debug] late_audio ctx=%d stream=%d codec=%d track=%s\n", (int)cAVIdx, stream->index,
+			(int)get_codecpar(stream)->codec_id, (track && track->stream == stream) ? "started" : "none");
+	}
 	if (!track || track->stream != stream)
 	{
 		/* no encoding the output knows: do not try with every packet */
@@ -1948,6 +2012,11 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 		boundCtx != track->AVIdx || boundStream != ((AVStream *)track->stream)->index)
 	{
 		hls_timeline_bind(timeline, route->kind, track->AVIdx, ((AVStream *)track->stream)->index);
+		if (hls_ad_debug_enabled())
+		{
+			hls_ad_debug_log("[hls-ad-debug] bind type=%s ctx=%d stream=%d before_ctx=%d before_stream=%d\n",
+				hlsKindName(route->kind), track->AVIdx, ((AVStream *)track->stream)->index, boundCtx, boundStream);
+		}
 	}
 
 	if (track->AVIdx != (int32_t)cAVIdx)
@@ -1991,6 +2060,10 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 	/* sound can start with any packet, video with a key frame only */
 	verdict = hls_timeline_packet(timeline, route->kind, (int)cAVIdx, packet->stream_index, ts, duration, route->wrap_bits,
 		route->kind == HLS_TL_AUDIO || (packet->flags & AV_PKT_FLAG_KEY) != 0, &res);
+	if (hls_ad_debug_enabled())
+	{
+		hlsLogRoute(route->kind, cAVIdx, stream, verdict, &res);
+	}
 
 	if (res.events & (HLS_TL_EV_HANDOVER | HLS_TL_EV_OPENED | HLS_TL_EV_FOLLOWED | HLS_TL_EV_SKIP))
 	{
@@ -2337,6 +2410,11 @@ static void FFMPEGThread(Context_t *context)
 	hlsEpochSet[0] = 0;
 	hlsEpochSet[1] = 0;
 	hlsLateAudioFailed = NULL;
+	if (hlsTimeline && hls_ad_debug_enabled())
+	{
+		hls_ad_debug_log("[hls-ad-debug] transport stream segments, initial streams ctx0=%u ctx1=%u\n",
+			hlsInitialStreams[0], avContextTab[1] ? hlsInitialStreams[1] : 0);
+	}
 
 	uint32_t bufferSize = 0;
 	context->output->Command(context, OUTPUT_GET_BUFFER_SIZE, &bufferSize);
@@ -2613,6 +2691,11 @@ static void FFMPEGThread(Context_t *context)
 				if (hlsRoute.evidence)
 				{
 					hlsActive = 1;
+					if (hls_ad_debug_enabled())
+					{
+						hls_ad_debug_log("[hls-ad-debug] discontinuity ctx=%d stream=%d: feeding by stream type from here on\n",
+							(int)cAVIdx, packet.stream_index);
+					}
 				}
 				else
 				{

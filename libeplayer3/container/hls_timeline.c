@@ -36,6 +36,10 @@ typedef struct Stream_s
 	unsigned tail_mark;  /* writes of the decoder when the counting began */
 	int64_t  tail_span;  /* stream time handed out since then */
 	unsigned owned;      /* bit per kind: has fed that decoder */
+	unsigned alt;        /* bit per kind: ran next to the stream that feeds that decoder */
+	unsigned par_mark;   /* packets the bound stream had delivered at its last packet */
+	int64_t  par_pend;   /* stream time it went on since it was last counted */
+	int64_t  par_span;   /* stream time it went on while the bound stream delivered */
 	int64_t  last_in;    /* the furthest it got, with the turns of the wrap */
 	int64_t  turn;       /* what its last packet had more than its timestamp */
 } Stream_t;
@@ -269,6 +273,8 @@ void hls_timeline_reset(HlsTimeline_t *t)
 			t->streams[c][i].seen = 0;
 			t->streams[c][i].fate = 0;
 			t->streams[c][i].tail = 0;
+			t->streams[c][i].par_pend = 0;
+			t->streams[c][i].par_span = 0;
 		}
 	}
 	for (k = 0; k < HLS_TL_KINDS; k++)
@@ -496,14 +502,52 @@ int hls_timeline_packet(HlsTimeline_t *t, int kind, int ctx, int stream, int64_t
 		 * input found the streams when it was opened, and it takes over
 		 * once the bound stream has delivered nothing for a while. A
 		 * stream whose times lie near the decoder's may be either; the
-		 * selection stays. */
+		 * selection stays. A stream that kept going while the bound
+		 * stream delivered, for longer than a demuxer hands out of a
+		 * replaced stream, is a track of the same section: it never
+		 * takes over, wherever its later packets lie. */
 		d->others = 1;
 		l = get_line(t, d->line);
-		if (!d->started || near(closest(raw + l->offset, d->last_out, wrap), d->last_out, HLS_TL_GAP_MAX))
+		if (s->seen && !(s->alt & (1u << kind)))
+		{
+			if (!cont)
+			{
+				/* a discontinuity of its own: what it ran before belongs
+				 * to another section */
+				s->par_pend = 0;
+				s->par_span = 0;
+			}
+			else if (!back)
+			{
+				s->par_pend += fwd;
+			}
+			if (d->started && s->par_mark != d->fed)
+			{
+				/* The bound stream delivered since the last packet of
+				 * this one: what this one ran since it was last counted
+				 * ran next to it, unless that took a silence of the
+				 * bound stream as long as a demuxer hands out of a
+				 * replaced stream. */
+				if (s->par_pend < HLS_TL_TAIL_SPAN)
+				{
+					s->par_span += s->par_pend;
+				}
+				s->par_pend = 0;
+				if (s->par_span >= HLS_TL_TAIL_SPAN)
+				{
+					s->alt |= 1u << kind;
+				}
+			}
+		}
+		s->par_mark = d->fed;
+		if (!d->started || (s->alt & (1u << kind)) || near(closest(raw + l->offset, d->last_out, wrap), d->last_out, HLS_TL_GAP_MAX))
 		{
 			s->tail = 0;
 			s->seen = 1;
-			s->last_in = in;
+			if (!back)
+			{
+				s->last_in = in;
+			}
 			return HLS_TL_IGNORE;
 		}
 		if (!s->tail || s->tail_mark != d->fed)

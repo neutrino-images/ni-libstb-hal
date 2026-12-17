@@ -248,6 +248,58 @@ int LinuxDvbStop(Context_t *context, char *type);
 #define getLinuxDVBMutex() pthread_mutex_lock(&LinuxDVBmutex)
 #define releaseLinuxDVBMutex() pthread_mutex_unlock(&LinuxDVBmutex)
 
+/* A write into a full decoder (paused, frozen, or simply ahead) blocks -
+ * (Broadcom: also with O_NONBLOCK). It is made with the DVB mutex
+ * released, so that pause, audio switch, clear and stop are not held up by
+ * it (an audio switch in pause hung the front end: the writer blocked in
+ * write() holding the mutex). A clear, switch or stop meanwhile counts up
+ * writeGeneration: the rest of the packet is dropped instead of going into
+ * the emptied decoder. */
+static volatile uint32_t writeGeneration = 0;
+static uint32_t writeGenerationOfPacket = 0;
+
+/* called by Write() with the DVB mutex held */
+static ssize_t LinuxDvbWriteV(int fd, const struct iovec *iov, int ic)
+{
+	ssize_t len = 0;
+	int i;
+	for (i = 0; i < ic; i++)
+	{
+		const uint8_t *buf = iov[i].iov_base;
+		size_t size = iov[i].iov_len;
+		while (size > 0)
+		{
+			if (PlaybackDieNow(0))
+				return -1;
+			releaseLinuxDVBMutex();
+			ssize_t ret = write(fd, buf, size);
+			int err = errno;
+			getLinuxDVBMutex();
+			if (writeGeneration != writeGenerationOfPacket)
+				return -1;
+			errno = err;
+			if (ret < 0)
+			{
+				if (errno != EAGAIN && errno != EINTR)
+				{
+					linuxdvb_err("write: ERROR %d, %s\n", errno, strerror(errno));
+					return -1;
+				}
+				releaseLinuxDVBMutex();
+				usleep(5000);
+				getLinuxDVBMutex();
+				if (writeGeneration != writeGenerationOfPacket)
+					return -1;
+				continue;
+			}
+			buf += ret;
+			size -= ret;
+			len += ret;
+		}
+	}
+	return len;
+}
+
 static int LinuxDvbMapBypassMode(int bypass, bool primary)
 {
 	if (STB_DREAMBOX == GetSTBType())
@@ -545,6 +597,7 @@ int LinuxDvbStop(Context_t *context __attribute__((unused)), char *type)
 		ioctl(audiofd, AUDIO_CLEAR_BUFFER);
 
 	getLinuxDVBMutex();
+	writeGeneration++;
 
 	/* each step once: a stopped decoder is left alone (see videoRunning) */
 	if (video && videofd != -1)
@@ -834,6 +887,7 @@ int LinuxDvbClear(Context_t *context __attribute__((unused)), char *type)
 	if ((video && videofd != -1) || (audio && audiofd != -1))
 	{
 		getLinuxDVBMutex();
+		writeGeneration++;
 
 		if (video && videofd != -1)
 		{
@@ -934,6 +988,7 @@ int LinuxDvbSwitch(Context_t *context, char *type)
 	if ((video && videofd != -1) || (audio && audiofd != -1))
 	{
 		getLinuxDVBMutex();
+		writeGeneration++;
 
 		if (audio && audiofd != -1)
 		{
@@ -1088,6 +1143,7 @@ static int Write(Context_t *context, void *_out)
 	if (video)
 	{
 		getLinuxDVBMutex();
+		writeGenerationOfPacket = writeGeneration;
 
 		char *Encoding = NULL;
 		context->manager->video->Command(context, MANAGER_GETENCODING, &Encoding);
@@ -1181,7 +1237,7 @@ static int Write(Context_t *context, void *_out)
 			call.Height       = out->height;
 			call.InfoFlags    = out->infoFlags;
 			call.Version      = 0;
-			call.WriteV       = isBufferedOutput ? BufferingWriteV : writev_with_retry;
+			call.WriteV       = isBufferedOutput ? BufferingWriteV : LinuxDvbWriteV;
 
 			if (writer->writeData)
 			{
@@ -1222,6 +1278,7 @@ static int Write(Context_t *context, void *_out)
 			return cERR_LINUXDVB_NO_ERROR;
 
 		getLinuxDVBMutex();
+		writeGenerationOfPacket = writeGeneration;
 
 		linuxdvb_printf(20, "Encoding = %s\n", Encoding);
 
@@ -1252,7 +1309,7 @@ static int Write(Context_t *context, void *_out)
 			call.FrameScale     = out->timeScale;
 			call.InfoFlags      = out->infoFlags;
 			call.Version        = 0;
-			call.WriteV         = isBufferedOutput ? BufferingWriteV : writev_with_retry;
+			call.WriteV         = isBufferedOutput ? BufferingWriteV : LinuxDvbWriteV;
 
 			if (writer->writeData)
 			{

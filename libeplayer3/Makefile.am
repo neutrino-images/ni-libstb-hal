@@ -15,6 +15,7 @@ SOURCE_FILES  = container/container.c
 SOURCE_FILES += container/container_ffmpeg.c
 SOURCE_FILES += container/container_drmhandler.c
 SOURCE_FILES += container/container_drm.c
+SOURCE_FILES += container/hls_timeline.c
 SOURCE_FILES += manager/manager.c
 SOURCE_FILES += manager/audio.c
 SOURCE_FILES += manager/video.c

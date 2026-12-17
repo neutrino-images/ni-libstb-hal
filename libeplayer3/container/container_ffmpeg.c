@@ -1439,6 +1439,53 @@ static char *searchMeta(void *metadata, char *ourTag)
 /* Worker Thread                */
 /* **************************** */
 
+/* A stream whose codec is not known yet (codec_id NONE, e.g. a private
+ * MPEG-TS stream_type 0x80-0xFF) is left open by update_tracks: the
+ * MPEG-TS demuxer skips a discarded stream before it asks for probing, so
+ * discarding it at once kept FFmpeg from ever finding the codec. FFmpeg
+ * returns no packet of a stream while it probes it; a packet that still
+ * comes with codec_id NONE means the probing found nothing: the stream is
+ * discarded now (1, the packet is to be dropped). */
+static int unprobed_stream_ended(AVStream *stream)
+{
+	enum AVMediaType type = get_codecpar(stream)->codec_type;
+	if (stream->discard == AVDISCARD_ALL ||
+		get_codecpar(stream)->codec_id != AV_CODEC_ID_NONE ||
+		type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO ||
+		type == AVMEDIA_TYPE_SUBTITLE)
+		return 0;
+	stream->discard = AVDISCARD_ALL;
+	ffmpeg_printf(10, "stream %d: codec not found by probing, discarded\n", stream->index);
+	return 1;
+}
+
+/* MPEG-TS stream_type 0x11 is AAC in LATM. FFmpeg leaves its codec to
+ * probing; with the short analysis of a live stream the probe can end only
+ * at the final flush of avformat_find_stream_info(), and the probed codec
+ * is overwritten by the codec context that was not updated (codec none,
+ * type unknown). The track was not added: no sound when it is the main
+ * audio (DVB-T2 via Tvheadend). Such a track is set to AAC LATM. */
+static void mpegts_latm_codec_fix(AVFormatContext *avContext)
+{
+	uint32_t i;
+	if (!avContext || !avContext->iformat || strcmp(avContext->iformat->name, "mpegts"))
+		return;
+	for (i = 0; i < avContext->nb_streams; i++)
+	{
+		AVStream *stream = avContext->streams[i];
+		AVCodecParameters *par = get_codecpar(stream);
+		if (par->codec_id == AV_CODEC_ID_NONE && par->codec_tag == 0x11 &&
+			(par->codec_type == AVMEDIA_TYPE_UNKNOWN || par->codec_type == AVMEDIA_TYPE_DATA ||
+				par->codec_type == AVMEDIA_TYPE_AUDIO))
+		{
+			par->codec_type = AVMEDIA_TYPE_AUDIO;
+			par->codec_id = AV_CODEC_ID_AAC_LATM;
+			ffmpeg_printf(1, "stream %d (pid 0x%x): MPEG-TS type 0x11 without codec after the probe, set to AAC LATM\n",
+				stream->index, stream->id);
+		}
+	}
+}
+
 static void FFMPEGThread(Context_t *context)
 {
 	char threadname[17];
@@ -1739,6 +1786,15 @@ static void FFMPEGThread(Context_t *context)
 				releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 				continue;
 			}
+		}
+
+		if (!isWaitingForFinish && ffmpegStatus == 0 &&
+			unprobed_stream_ended(avContextTab[cAVIdx]->streams[packet.stream_index]))
+		{
+			/* a stream left open for probing whose codec was not found */
+			wrapped_packet_unref(&packet);
+			releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+			continue;
 		}
 
 		if (!isWaitingForFinish && (ffmpegStatus == 0))
@@ -3349,6 +3405,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 			ffmpeg_err("Error avformat_find_stream_info\n");
 		}
 		context->playback->openStartTimeUs = 0;
+		mpegts_latm_codec_fix(avContextTab[AVIdx]);
 	}
 //for buffered io
 	if (avContextTab[AVIdx] != NULL && avContextTab[AVIdx]->pb != NULL && !context->playback->isTSLiveMode)
@@ -4584,6 +4641,13 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 				case AVMEDIA_TYPE_ATTACHMENT:
 				case AVMEDIA_TYPE_NB:
 				default:
+					/* not discarded while FFmpeg may still find its codec,
+					 * see unprobed_stream_ended() */
+					if (get_codecpar(stream)->codec_id == AV_CODEC_ID_NONE)
+					{
+						ffmpeg_printf(10, "stream %d: codec not known yet, left open for probing\n", stream->index);
+						break;
+					}
 					stream->discard = AVDISCARD_ALL;
 					ffmpeg_err("not handled or unknown codec_type %d\n", get_codecpar(stream)->codec_type);
 					break;

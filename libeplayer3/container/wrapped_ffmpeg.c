@@ -111,12 +111,13 @@ void free_all_stored_avcodec_context()
 	while (g_codecCtxStoreListHead != NULL)
 	{
 		CodecCtxStoreItem_t *ptr = g_codecCtxStoreListHead->next;
+		avcodec_free_context(&g_codecCtxStoreListHead->avCodecCtx);
 		free(g_codecCtxStoreListHead);
 		g_codecCtxStoreListHead = ptr;
 	}
 }
 
-int store_avcodec_context(AVCodecContext *avCodecCtx __attribute__((unused)), uint32_t cAVIdx __attribute__((unused)), int id __attribute__((unused)))
+int store_avcodec_context(AVCodecContext *avCodecCtx, uint32_t cAVIdx, int id)
 {
 	CodecCtxStoreItem_t *ptr = malloc(sizeof(CodecCtxStoreItem_t));
 	if (!ptr)
@@ -125,6 +126,9 @@ int store_avcodec_context(AVCodecContext *avCodecCtx __attribute__((unused)), ui
 	}
 
 	memset(ptr, 0x00, sizeof(CodecCtxStoreItem_t));
+	ptr->cAVIdx = cAVIdx;
+	ptr->id = id;
+	ptr->avCodecCtx = avCodecCtx;
 	ptr->next = g_codecCtxStoreListHead;
 	g_codecCtxStoreListHead = ptr;
 
@@ -139,7 +143,9 @@ void free_all_stored_avcodec_context()
 static AVCodecContext *wrapped_avcodec_get_context(uint32_t cAVIdx, AVStream *stream)
 {
 #if (LIBAVFORMAT_VERSION_MAJOR > 57) || ((LIBAVFORMAT_VERSION_MAJOR == 57) && (LIBAVFORMAT_VERSION_MINOR > 32))
-	AVCodecContext *avCodecCtx = restore_avcodec_context(cAVIdx, stream->id);
+	/* AVStream.id need not be unique (FLV: 0 for every stream, and
+	 * container_ffmpeg_update_tracks() rewrites ids), the index is */
+	AVCodecContext *avCodecCtx = restore_avcodec_context(cAVIdx, stream->index);
 	if (!avCodecCtx)
 	{
 		avCodecCtx = avcodec_alloc_context3(NULL);
@@ -160,7 +166,13 @@ static AVCodecContext *wrapped_avcodec_get_context(uint32_t cAVIdx, AVStream *st
 #else
 		avCodecCtx->pkt_timebase = stream->time_base;
 #endif
-		store_avcodec_context(avCodecCtx, cAVIdx, stream->id);
+		/* only a stored context is found again, flushed and freed */
+		if (store_avcodec_context(avCodecCtx, cAVIdx, stream->index) < 0)
+		{
+			ffmpeg_err("storing the context for stream %d failed\n", (int)stream->id);
+			avcodec_free_context(&avCodecCtx);
+			return NULL;
+		}
 	}
 
 	return avCodecCtx;

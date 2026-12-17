@@ -95,6 +95,33 @@ static int64_t swClockPlayed = 0;                    /* us, before swClockSince 
 static int64_t swClockSince = -1;                    /* us, -1: paused or not started */
 static int64_t swClockHeld = -1; /* 90 kHz: where a jump left; until audio comes after it */
 
+/* The video PTS written since the start or the last clear (90 kHz). Right
+ * after a start the video decoder still answers the position where the
+ * playback before ended, and right before the data a value that wraps to
+ * about 2^33: an answer outside what was written (1 s margin) is no
+ * position. Nothing written yet: no answer counts. */
+static int64_t vWrittenFirst = -1, vWrittenLast = -1;
+
+static void vWrittenReset(void)
+{
+	vWrittenFirst = vWrittenLast = -1;
+}
+
+static void vWritten(int64_t pts)
+{
+	if (pts < 0 || pts == INVALID_PTS_VALUE)
+		return;
+	if (vWrittenFirst < 0 || pts < vWrittenFirst)
+		vWrittenFirst = pts;
+	if (pts > vWrittenLast)
+		vWrittenLast = pts;
+}
+
+static int vPtsPlausible(unsigned long long int pts)
+{
+	return vWrittenFirst >= 0 && (int64_t)pts >= vWrittenFirst - 90000 && (int64_t)pts <= vWrittenLast + 90000;
+}
+
 static int64_t swClockNow(void)
 {
 	struct timespec ts;
@@ -386,6 +413,8 @@ int LinuxDvbPlay(Context_t *context, char *type)
 
 	if (audio)
 		swClockReset(1);
+	if (video)
+		vWrittenReset();
 
 	if (video && videofd != -1)
 	{
@@ -768,6 +797,8 @@ int LinuxDvbClear(Context_t *context __attribute__((unused)), char *type)
 			sink->clear();
 		sinkEnd = -1;
 	}
+	if (video)
+		vWrittenReset();
 
 	if ((video && videofd != -1) || (audio && audiofd != -1))
 	{
@@ -814,8 +845,8 @@ int LinuxDvbPts(Context_t *context __attribute__((unused)), unsigned long long i
 		if (ioctl(videofd, VIDEO_GET_PTS, (void *)&cur))
 			linuxdvb_err("VIDEO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
 		// a video decoder without a stream may answer 0 (audio only files):
-		// then the audio decoder's
-		else if (cur)
+		// then the audio decoder's; one from before the data written too
+		else if (cur && vPtsPlausible(cur))
 			ret = cERR_LINUXDVB_NO_ERROR;
 	}
 
@@ -1132,6 +1163,8 @@ static int Write(Context_t *context, void *_out)
 				linuxdvb_err("%s\n", strerror(errno));
 				ret = cERR_LINUXDVB_ERROR;
 			}
+			else
+				vWritten(out->pts);
 		}
 
 		free(Encoding);

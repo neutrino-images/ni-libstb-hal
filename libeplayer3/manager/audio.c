@@ -23,6 +23,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #include <libavformat/avformat.h>
 #include "manager.h"
@@ -50,6 +51,11 @@
 static Track_t *Tracks = NULL;
 static int TrackCount = 0;
 static int CurrentTrack = 0;    //TRACK[0] as default.
+
+/* The play thread may change what a track of the running playback says,
+ * and other threads ask for the current track then. Taken after the lock
+ * of the container if both are held. */
+static pthread_mutex_t TracksMutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ***************************** */
 /* Prototypes                    */
@@ -191,6 +197,24 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 
 	audio_mgr_printf(10, "\n");
 
+	if (command == MANAGER_LOCK)
+	{
+		pthread_mutex_lock(&TracksMutex);
+		return ret;
+	}
+	if (command == MANAGER_UNLOCK)
+	{
+		pthread_mutex_unlock(&TracksMutex);
+		return ret;
+	}
+
+	if (command == MANAGER_LIST)
+	{
+		/* adds its tracks through this function */
+		container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+	}
+	pthread_mutex_lock(&TracksMutex);
+
 	switch (command)
 	{
 		case MANAGER_ADD:
@@ -201,7 +225,6 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 		}
 		case MANAGER_LIST:
 		{
-			container_ffmpeg_update_tracks(context, context->playback->uri, 0);
 //			*((TrackDescription_t **)argument) = ManagerList(context);
 			*((char ***)argument) = (char **)ManagerList(context);
 			break;
@@ -328,6 +351,8 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 			ret = cERR_AUDIO_MGR_ERROR;
 			break;
 	}
+
+	pthread_mutex_unlock(&TracksMutex);
 
 	audio_mgr_printf(10, "returning %d\n", ret);
 

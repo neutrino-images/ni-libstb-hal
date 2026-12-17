@@ -23,6 +23,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "manager.h"
 #include "common.h"
@@ -51,6 +52,12 @@ static int TrackCount = 0;
 static int CurrentTrack = 0;    //TRACK[0] as default.
 
 static void (* updatedTrackInfoFnc)(void) = NULL;
+
+/* The play thread may change what a track of the running playback says,
+ * and other threads ask for the current track then. Taken after the lock
+ * of the container if both are held, and not held while anything outside
+ * the manager is called. */
+static pthread_mutex_t TracksMutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ***************************** */
 /* Prototypes                    */
@@ -182,8 +189,35 @@ static int ManagerDel(Context_t *context)
 static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 {
 	int ret = cERR_VIDEO_MGR_NO_ERROR;
+	int locked = 1;
 
 	video_mgr_printf(10, "\n");
+
+	if (command == MANAGER_LOCK)
+	{
+		pthread_mutex_lock(&TracksMutex);
+		return ret;
+	}
+	if (command == MANAGER_UNLOCK)
+	{
+		pthread_mutex_unlock(&TracksMutex);
+		return ret;
+	}
+	if (command == MANAGER_UPDATED_TRACK_INFO || command == MANAGER_REGISTER_UPDATED_TRACK_INFO)
+	{
+		/* the function called there may ask the manager in turn */
+		locked = 0;
+	}
+
+	if (command == MANAGER_LIST)
+	{
+		/* adds its tracks through this function */
+		container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+	}
+	if (locked)
+	{
+		pthread_mutex_lock(&TracksMutex);
+	}
 
 	switch (command)
 	{
@@ -195,7 +229,6 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 		}
 		case MANAGER_LIST:
 		{
-			container_ffmpeg_update_tracks(context, context->playback->uri, 0);
 			*((char ***)argument) = (char **)ManagerList(context);
 			break;
 		}
@@ -228,7 +261,9 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 					track->height               = Tracks[CurrentTrack].height;
 					track->aspect_ratio_num     = Tracks[CurrentTrack].aspect_ratio_num;
 					track->aspect_ratio_den     = Tracks[CurrentTrack].aspect_ratio_den;
+					pthread_mutex_unlock(&TracksMutex);
 					context->output->video->Command(context, OUTPUT_GET_PROGRESSIVE, &(track->progressive));
+					pthread_mutex_lock(&TracksMutex);
 				}
 			}
 			else
@@ -323,6 +358,11 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 			video_mgr_err("ContainerCmd %d not supported!\n", command);
 			ret = cERR_VIDEO_MGR_ERROR;
 			break;
+	}
+
+	if (locked)
+	{
+		pthread_mutex_unlock(&TracksMutex);
 	}
 
 	video_mgr_printf(10, "returning %d\n", ret);

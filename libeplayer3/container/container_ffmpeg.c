@@ -58,6 +58,7 @@
 #include "aac.h"
 #include "pcm.h"
 #include "ffmpeg_metadata.h"
+#include "hls_timeline.h"
 
 /* ***************************** */
 /* Makros/Constants              */
@@ -84,6 +85,9 @@
 #define cERR_CONTAINER_FFMPEG_END_OF_FILE    -10
 
 #define IPTV_AV_CONTEXT_MAX_NUM 2
+#if IPTV_AV_CONTEXT_MAX_NUM > HLS_TL_CONTEXTS
+#error "hls_timeline.h covers fewer input contexts than this file opens"
+#endif
 
 #define HLS_AD_DEBUG_DRIFT_WARN_PTS          22500LL  /* 250 ms at 90 kHz */
 #define HLS_AD_DEBUG_DRIFT_RECOVERY_PTS      45000LL  /* 500 ms at 90 kHz */
@@ -109,6 +113,22 @@ static AVFormatContext *avContextTab[IPTV_AV_CONTEXT_MAX_NUM] = {NULL, NULL};
 static int32_t use_custom_io[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 #endif
 static AVDictionary *g_avio_opts = NULL;
+
+/* number of streams each input had when its tracks were set up */
+static uint32_t hlsInitialStreams[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
+/* The inputs are such that they can be fed by stream type on one
+ * timeline. Decided when the play thread starts, for the whole playback. */
+static int32_t hlsByType = 0;
+/* They are fed that way: the input has shown a discontinuity. Until then
+ * every packet goes the way it went without any of this. */
+static int32_t hlsActive = 0;
+/* what the timeline had more than the timestamp of the first packet of a
+ * context, whole turns of the timestamp wrap */
+static int64_t hlsEpoch[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
+static int32_t hlsEpochSet[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
+/* strings a track gave up, kept until the next input is opened */
+static char **hlsRetired = NULL;
+static uint32_t hlsRetiredCount = 0;
 
 static int64_t latestPts = 0;
 
@@ -192,6 +212,20 @@ typedef struct HlsAdDebugState_s
 	int audio_sample_rate;
 	int audio_channels;
 } HlsAdDebugState_t;
+
+/* What the play thread does with one packet of an HLS input */
+typedef struct HlsRoute_s
+{
+	int     active;     /* HLS input: audio and video go by stream type */
+	int     kind;       /* HLS_TL_VIDEO, HLS_TL_AUDIO, -1 for anything else */
+	int     write;      /* the decoder of that kind takes the packet */
+	int     stray;      /* no decoder is fed from the stream of the packet */
+	int     wrap_bits;  /* width of the timestamps if they may carry a wrap offset */
+	int     has_ref;
+	int     evidence;   /* the packet shows that the input has a discontinuity */
+	int64_t ref;        /* the time of the packet its place was found by, 90 kHz */
+	int64_t delta;      /* what the timeline adds to the times of the packet */
+} HlsRoute_t;
 
 static int read_hls_playlist_info(const char *url, uint32_t timeout_ms, HlsPlaylistInfo_t *info);
 static int32_t container_ffmpeg_seek_bytes(off_t pos);
@@ -1454,6 +1488,488 @@ static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts)
 	return doCalcPts(avContextTab[avContextIdx]->start_time, stream->time_base, pts);
 }
 
+/* ***************************** */
+/* HLS with discontinuities      */
+/* ***************************** */
+
+/* At a discontinuity (server-side inserted advertising, programme
+ * boundaries) the transport stream of an HLS input may change its PIDs.
+ * The demuxer then hands out the elementary streams under new stream
+ * indexes, all with the id of the playlist, and the timestamps begin
+ * anew. For such inputs audio and video are therefore not assigned by
+ * stream id: the timeline module names the stream that feeds each
+ * decoder and the offset onto one continuous output timeline. */
+
+/* Returns 1 if the stream comes out of transport stream segments. The
+ * HLS demuxer hands on what the demuxer of the segments states, also for
+ * streams that come up later: 90 kHz in 33 bit, and the stream type of
+ * the transport stream as codec tag. Audio without a container counts
+ * the same way, but has no tag; fragmented MP4 counts otherwise. */
+static int32_t hlsTsTime(AVStream *stream)
+{
+	return stream->pts_wrap_bits == 33 && stream->time_base.num == 1 && stream->time_base.den == 90000 &&
+		get_codecpar(stream)->codec_tag != 0;
+}
+
+/* Returns 1 if the inputs are what the handling of discontinuities is
+ * made for: every input is HLS, and its audio and video streams come out
+ * of transport stream segments. Segments in another container, or in
+ * none, keep their tracks apart and count their time in other ways; such
+ * an input, alone or next to one with transport stream segments, is
+ * played the way it was without this. */
+static int32_t hlsFedByType(void)
+{
+	uint32_t i;
+	uint32_t n;
+	int32_t found = 0;
+
+	for (i = 0; i < IPTV_AV_CONTEXT_MAX_NUM; i += 1)
+	{
+		AVFormatContext *avContext = avContextTab[i];
+
+		if (NULL == avContext)
+		{
+			continue;
+		}
+
+		if (!isHlsInput(avContext))
+		{
+			return 0;
+		}
+
+		found = 1;
+		for (n = 0; n < avContext->nb_streams; n += 1)
+		{
+			AVStream *stream = avContext->streams[n];
+			enum AVMediaType type = get_codecpar(stream)->codec_type;
+
+			if ((type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO) && !hlsTsTime(stream))
+			{
+				return 0;
+			}
+		}
+	}
+
+	return found;
+}
+
+static int64_t hlsRescale(AVStream *stream, int64_t ts)
+{
+	if (stream->time_base.den > 0)
+	{
+		ts = av_rescale(ts, (int64_t)stream->time_base.num * 90000, stream->time_base.den);
+	}
+	return ts;
+}
+
+/* Where a timestamp of a packet the timeline module placed lies on the
+ * output timeline. That is what calcPts() makes of it, the time since
+ * the start of its input, plus what the timeline adds; for a packet that
+ * was placed without a discontinuity before it the two are the same.
+ * Returns 0 if the time is not known or before the start. It is not cut
+ * to the width of a PES timestamp: the choice of the context to read
+ * next goes by it, and a context that has passed that width is still
+ * ahead of one that has not. */
+static int hlsRoutedTime(const HlsRoute_t *route, uint32_t avContextIdx, AVStream *stream, int64_t pts, int64_t *time)
+{
+	int64_t start_time = avContextTab[avContextIdx]->start_time;
+
+	if (!stream || pts == (int64_t)AV_NOPTS_VALUE || !route->has_ref)
+	{
+		return 0;
+	}
+
+	pts = hlsRescale(stream, pts);
+	if (start_time != AV_NOPTS_VALUE)
+	{
+		pts -= 90000 * start_time / AV_TIME_BASE;
+	}
+
+	pts += route->delta;
+	if (pts < 0)
+	{
+		return 0;
+	}
+
+	*time = pts;
+	return 1;
+}
+
+/* calcPts() for a timestamp of a packet the timeline module placed. Any
+ * other packet gets what calcPts() returns. */
+static int64_t calcRoutedPts(const HlsRoute_t *route, uint32_t avContextIdx, AVStream *stream, int64_t pts)
+{
+	if (!route->write)
+	{
+		return calcPts(avContextIdx, stream, pts);
+	}
+
+	if (!hlsRoutedTime(route, avContextIdx, stream, pts, &pts))
+	{
+		return INVALID_PTS_VALUE;
+	}
+
+	return pts & 0x01FFFFFFFFull; // PES header can handle only 33 bit PTS
+}
+
+/* The time of a packet of a stream no decoder is fed from, on the
+ * output timeline like hlsRoutedTime(). Such a packet still tells how
+ * far its context has been read, which decides the context that is read
+ * next. INVALID_PTS_VALUE if its place on the output timeline is not
+ * known. */
+static int64_t calcStrayPts(const HlsTimeline_t *timeline, uint32_t avContextIdx, AVStream *stream, int64_t pts)
+{
+	int64_t start_time = avContextTab[avContextIdx]->start_time;
+
+	if (!stream || pts == (int64_t)AV_NOPTS_VALUE || !hlsEpochSet[avContextIdx])
+	{
+		return INVALID_PTS_VALUE;
+	}
+
+	if (!hls_timeline_locate(timeline, hlsRescale(stream, pts), hlsTsTime(stream) ? 33 : 0, &pts))
+	{
+		return INVALID_PTS_VALUE;
+	}
+
+	pts -= hlsEpoch[avContextIdx];
+	if (start_time != AV_NOPTS_VALUE)
+	{
+		pts -= 90000 * start_time / AV_TIME_BASE;
+	}
+
+	if (pts < 0)
+	{
+		pts = INVALID_PTS_VALUE;
+	}
+
+	return pts;
+}
+
+/* Returns the encoding of the stream if the decoder of the track can go
+ * on with it, NULL if not. A track that is decoded in software or needs
+ * a codec context is tied to the stream it was set up for. */
+static char *hlsStreamEncoding(Track_t *track, AVStream *stream)
+{
+	int32_t version = 0;
+	char *encoding;
+
+	if (track->avCodecCtx || track->inject_as_pcm || track->inject_raw_pcm)
+	{
+		return NULL;
+	}
+
+	if (get_codecpar(stream)->codec_id == AV_CODEC_ID_MPEG4)
+	{
+		return NULL;
+	}
+
+	encoding = Codec2Encoding((int32_t)get_codecpar(stream)->codec_id, (int32_t)get_codecpar(stream)->codec_type,
+		(uint8_t *)get_codecpar(stream)->extradata,
+		(int)get_codecpar(stream)->extradata_size,
+		(int)get_codecpar(stream)->profile, &version);
+	if (encoding == NULL || !strncmp(encoding, "A_IPCM", 6) || !strncmp(encoding, "A_LPCM", 6) || !strncmp(encoding, "A_PCM", 5))
+	{
+		return NULL;
+	}
+
+	return encoding;
+}
+
+/* The managers hand out copies of a track's strings to other threads
+ * without the container mutex. A string a track gives up while it plays
+ * may therefore be in the middle of being copied; it is put aside here
+ * and freed when no track of this playback is left. */
+static void hlsRetire(char *str)
+{
+	char **list;
+
+	if (str == NULL)
+	{
+		return;
+	}
+
+	list = realloc(hlsRetired, (hlsRetiredCount + 1) * sizeof(*list));
+	if (list == NULL)
+	{
+		/* stays allocated */
+		return;
+	}
+
+	hlsRetired = list;
+	hlsRetired[hlsRetiredCount++] = str;
+}
+
+/* Only while no player thread runs. */
+static void hlsFreeRetired(void)
+{
+	while (hlsRetiredCount > 0)
+	{
+		free(hlsRetired[--hlsRetiredCount]);
+	}
+	free(hlsRetired);
+	hlsRetired = NULL;
+}
+
+/* Let the track go on with another stream of the same input. The track
+ * keeps its id, so the track list does not change. */
+static void hlsHandOver(Context_t *context, Track_t *track, AVStream *stream, int kind, const char *encoding, const AVPacket *packet)
+{
+	Manager_t *manager = kind == HLS_TL_VIDEO ? context->manager->video : context->manager->audio;
+	char *old = NULL;
+	int switched = 0;
+
+	/* other threads ask the manager for what the track says, and it
+	 * answers with this lock held */
+	manager->Command(context, MANAGER_LOCK, NULL);
+
+	track->stream = stream;
+	/* the track setup discards the streams no track uses */
+	stream->discard = AVDISCARD_DEFAULT;
+
+	if (kind == HLS_TL_VIDEO)
+	{
+		AVRational rateRational = get_frame_rate(stream);
+
+		AVRational aspect = stream->sample_aspect_ratio;
+
+		/* what the new stream does not state yet stays as the track has it */
+		if (get_codecpar(stream)->width > 0 && get_codecpar(stream)->height > 0)
+		{
+			track->width  = get_codecpar(stream)->width;
+			track->height = get_codecpar(stream)->height;
+		}
+
+		if (aspect.num <= 0 || aspect.den <= 0)
+		{
+			aspect = get_codecpar(stream)->sample_aspect_ratio;
+		}
+		if (aspect.num > 0 && aspect.den > 0)
+		{
+			track->aspect_ratio_num = aspect.num;
+			track->aspect_ratio_den = aspect.den;
+		}
+
+		track->extraData = get_codecpar(stream)->extradata;
+		track->extraSize = get_codecpar(stream)->extradata_size;
+
+		if (rateRational.num > 0 && rateRational.den > 0)
+		{
+			track->frame_rate = (uint32_t)(1000 * (int64_t)(rateRational.num) / (int64_t)(rateRational.den));
+			track->TimeScale = track->frame_rate < 23970 ? 1001 : 1000;
+		}
+	}
+	else
+	{
+		/* The header prepared for the previous stream need not fit. Audio
+		 * out of a transport stream brings its header in every frame; the
+		 * writer is told so by a marker. */
+		const char *marker = NULL;
+		size_t markerLen = 0;
+
+		if (get_codecpar(stream)->codec_id == AV_CODEC_ID_AAC_LATM)
+		{
+			marker = "LATM";
+			markerLen = sizeof("LATM");
+		}
+		else if (get_codecpar(stream)->codec_id == AV_CODEC_ID_AAC && HasADTSHeader(packet->data, packet->size))
+		{
+			marker = ADTS_MARKER;
+			markerLen = sizeof(ADTS_MARKER);
+		}
+
+		if (marker)
+		{
+			uint8_t *buf = malloc(markerLen);
+			if (buf)
+			{
+				memcpy(buf, marker, markerLen);
+				free(track->aacbuf);
+				track->aacbuf = buf;
+				track->aacbuflen = markerLen;
+				track->have_aacheader = 1;
+			}
+		}
+		else if (get_codecpar(stream)->codec_id != AV_CODEC_ID_AAC)
+		{
+			free(track->aacbuf);
+			track->aacbuf = NULL;
+			track->aacbuflen = 0;
+			track->have_aacheader = -1;
+		}
+	}
+
+	if (track->Encoding == NULL || strcmp(track->Encoding, encoding) != 0)
+	{
+		char *copy = strdup(encoding);
+		if (copy)
+		{
+			old = track->Encoding;
+			track->Encoding = copy;
+			switched = 1;
+		}
+	}
+
+	manager->Command(context, MANAGER_UNLOCK, NULL);
+
+	if (switched)
+	{
+		Output_t *output = kind == HLS_TL_VIDEO ? context->output->video : context->output->audio;
+
+		hlsRetire(old);
+		/* Another codec: the driver has to be set to the new stream type.
+		 * It asks the manager for the encoding, so not with its lock held. */
+		if (output)
+		{
+			output->Command(context, OUTPUT_SWITCH, kind == HLS_TL_VIDEO ? "video" : "audio");
+		}
+	}
+}
+
+/* Decide what happens to a packet of an HLS input. Called with the
+ * container mutex held. */
+static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t cAVIdx, AVPacket *packet, HlsRoute_t *route)
+{
+	AVFormatContext *avContext = avContextTab[cAVIdx];
+	AVStream *stream = avContext->streams[packet->stream_index];
+	Manager_t *manager = NULL;
+	Track_t *track = NULL;
+	HlsTimelineResult_t res;
+	char *encoding = NULL;
+	int boundCtx = -1;
+	int boundStream = -1;
+	int verdict;
+	int64_t ts;
+	int64_t duration = 0;
+
+	memset(route, 0, sizeof(*route));
+	route->kind = -1;
+
+	if (!timeline || !hlsByType)
+	{
+		return;
+	}
+
+	if ((get_codecpar(stream)->codec_type == AVMEDIA_TYPE_VIDEO || get_codecpar(stream)->codec_type == AVMEDIA_TYPE_AUDIO) &&
+		!hlsTsTime(stream))
+	{
+		/* a stream that came up later and is of another kind: not for the
+		 * timeline, its packets go the way they always went */
+		return;
+	}
+	route->active = 1;
+
+	if ((uint32_t)stream->index >= hlsInitialStreams[cAVIdx] && hlsTsTime(stream))
+	{
+		/* the transport stream brought a stream, of whatever kind, that it
+		 * did not have when the input was opened: it has started over */
+		route->evidence = 1;
+	}
+
+	switch (get_codecpar(stream)->codec_type)
+	{
+		case AVMEDIA_TYPE_VIDEO:
+			route->kind = HLS_TL_VIDEO;
+			manager = context->manager->video;
+			break;
+		case AVMEDIA_TYPE_AUDIO:
+			route->kind = HLS_TL_AUDIO;
+			manager = context->manager->audio;
+			break;
+		default:
+			route->stray = 1;
+			return;
+	}
+
+	if (manager)
+	{
+		manager->Command(context, MANAGER_GET_TRACK, &track);
+	}
+
+	if (!track || !track->stream)
+	{
+		route->stray = 1;
+		return;
+	}
+
+	/* the track may have been chosen anew since the last packet */
+	if (!hls_timeline_bound(timeline, route->kind, &boundCtx, &boundStream) ||
+		boundCtx != track->AVIdx || boundStream != ((AVStream *)track->stream)->index)
+	{
+		hls_timeline_bind(timeline, route->kind, track->AVIdx, ((AVStream *)track->stream)->index);
+	}
+
+	if (track->AVIdx != (int32_t)cAVIdx)
+	{
+		route->stray = 1;
+		return;
+	}
+
+	if (stream != track->stream)
+	{
+		encoding = hlsStreamEncoding(track, stream);
+		if (encoding == NULL)
+		{
+			return;
+		}
+	}
+
+	ts = packet->dts != (int64_t)AV_NOPTS_VALUE ? packet->dts : packet->pts;
+	if (ts != (int64_t)AV_NOPTS_VALUE)
+	{
+		ts = hlsRescale(stream, ts);
+		route->has_ref = 1;
+		route->ref = ts;
+	}
+	else
+	{
+		ts = HLS_TL_NO_TS;
+	}
+
+	if (packet->duration > 0)
+	{
+		duration = hlsRescale(stream, packet->duration);
+	}
+
+	/* the wrap offset of the demuxer is known for transport stream time only */
+	if (hlsTsTime(stream))
+	{
+		route->wrap_bits = 33;
+	}
+
+	/* sound can start with any packet, video with a key frame only */
+	verdict = hls_timeline_packet(timeline, route->kind, (int)cAVIdx, packet->stream_index, ts, duration, route->wrap_bits,
+		route->kind == HLS_TL_AUDIO || (packet->flags & AV_PKT_FLAG_KEY) != 0, &res);
+
+	if (res.events & (HLS_TL_EV_HANDOVER | HLS_TL_EV_OPENED | HLS_TL_EV_FOLLOWED | HLS_TL_EV_SKIP))
+	{
+		/* the timestamps started over, or another stream carries the
+		 * programme on */
+		route->evidence = 1;
+	}
+
+	if (!hlsEpochSet[cAVIdx] && res.in != HLS_TL_NO_TS)
+	{
+		hlsEpoch[cAVIdx] = res.in - ts;
+		hlsEpochSet[cAVIdx] = 1;
+	}
+
+	/* the stream may take over with a packet that is itself left out */
+	if ((res.events & HLS_TL_EV_HANDOVER) && stream != track->stream)
+	{
+		hlsHandOver(context, track, stream, route->kind, encoding, packet);
+	}
+
+	if (verdict != HLS_TL_WRITE)
+	{
+		/* another track of the same kind, not a packet that was left out */
+		route->stray = verdict == HLS_TL_IGNORE;
+		return;
+	}
+
+	route->write = 1;
+	route->delta = res.out - route->ref - hlsEpoch[cAVIdx];
+}
+
 /* search for metatdata in context and stream
  * and map it to our metadata.
  */
@@ -1727,6 +2243,7 @@ static void FFMPEGThread(Context_t *context)
 	uint32_t cAVIdx = 0;
 	void *stamp = 0;
 	HlsAdDebugState_t hls_ad_debug;
+	HlsTimeline_t *hlsTimeline = NULL;
 	uint32_t aac_packet_log_count[IPTV_AV_CONTEXT_MAX_NUM] = {0};
 	memset(&hls_ad_debug, 0, sizeof(hls_ad_debug));
 
@@ -1750,6 +2267,23 @@ static void FFMPEGThread(Context_t *context)
 	}
 	ffmpeg_printf(10, "Running!\n");
 	hls_ad_debug_init(&hls_ad_debug, context);
+
+	uint32_t hlsIdx = 0;
+	/* the track setup of other threads reads this with the mutex held */
+	getMutex(__FILE__, __FUNCTION__, __LINE__);
+	hlsByType = hlsFedByType();
+	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+	if (hlsByType)
+	{
+		hlsTimeline = hls_timeline_new();
+	}
+	for (hlsIdx = 0; hlsTimeline && hlsIdx < IPTV_AV_CONTEXT_MAX_NUM; hlsIdx += 1)
+	{
+		hls_timeline_set_initial(hlsTimeline, (int)hlsIdx, (int)hlsInitialStreams[hlsIdx]);
+	}
+	hlsActive = 0;
+	hlsEpochSet[0] = 0;
+	hlsEpochSet[1] = 0;
 
 	uint32_t bufferSize = 0;
 	context->output->Command(context, OUTPUT_GET_BUFFER_SIZE, &bufferSize);
@@ -1859,6 +2393,7 @@ static void FFMPEGThread(Context_t *context)
 		if (do_seek_target_seconds || do_seek_target_bytes)
 		{
 			int res = -1;
+			int seeked = 0;
 			isWaitingForFinish = 0;
 			if (do_seek_target_seconds)
 			{
@@ -1878,6 +2413,10 @@ static void FFMPEGThread(Context_t *context)
 							seek_target_seconds += avContextTab[i]->start_time;
 						}
 						res = avformat_seek_file(avContextTab[i], -1, INT64_MIN, seek_target_seconds, INT64_MAX, 0);
+						if (res >= 0)
+						{
+							seeked = 1;
+						}
 						if (res < 0 && context->playback->BackWard)
 							bofcount = 1;
 					}
@@ -1890,7 +2429,10 @@ static void FFMPEGThread(Context_t *context)
 			}
 			else
 			{
-				container_ffmpeg_seek_bytes(seek_target_bytes);
+				if (container_ffmpeg_seek_bytes(seek_target_bytes) == cERR_CONTAINER_FFMPEG_NO_ERROR)
+				{
+					seeked = 1;
+				}
 			}
 			do_seek_target_seconds = 0;
 			do_seek_target_bytes = 0;
@@ -1901,6 +2443,13 @@ static void FFMPEGThread(Context_t *context)
 			currentAudioPts = -1;
 			latestPts = 0;
 			seek_target_flag = 0;
+			if (seeked)
+			{
+				/* the input goes on at another place: no time before it counts */
+				hls_timeline_reset(hlsTimeline);
+				hlsEpochSet[0] = 0;
+				hlsEpochSet[1] = 0;
+			}
 
 			// flush streams
 			uint32_t i = 0;
@@ -2016,20 +2565,53 @@ static void FFMPEGThread(Context_t *context)
 
 			context->playback->readCount += packet.size;
 
-			int32_t pid = stream_track_id(cAVIdx, avContextTab[cAVIdx], avContextTab[cAVIdx]->streams[packet.stream_index]);
+			AVStream *packetStream = avContextTab[cAVIdx]->streams[packet.stream_index];
+			int32_t pid = stream_track_id(cAVIdx, avContextTab[cAVIdx], packetStream);
+			HlsRoute_t hlsRoute;
 			if (lateAudioArmed && cAVIdx == 0 &&
-				get_codecpar(avContextTab[0]->streams[packet.stream_index])->codec_type == AVMEDIA_TYPE_AUDIO)
+				get_codecpar(packetStream)->codec_type == AVMEDIA_TYPE_AUDIO)
 			{
 				lateAudioArmed = 0;
 				startLateAudio = 1;
 			}
 
-			multiContextLastPts[cAVIdx] = calcPts(cAVIdx, avContextTab[cAVIdx]->streams[packet.stream_index], packet.pts);
+			hlsRoutePacket(context, hlsTimeline, cAVIdx, &packet, &hlsRoute);
+			if (hlsRoute.active && !hlsActive)
+			{
+				if (hlsRoute.evidence)
+				{
+					hlsActive = 1;
+				}
+				else
+				{
+					/* nothing has shown a discontinuity yet: the packet goes
+					 * the way it went without the timeline */
+					memset(&hlsRoute, 0, sizeof(hlsRoute));
+				}
+			}
+
+			if (!hlsRoute.active)
+			{
+				multiContextLastPts[cAVIdx] = calcPts(cAVIdx, packetStream, packet.pts);
+			}
+			else if (hlsRoute.write)
+			{
+				if (!hlsRoutedTime(&hlsRoute, cAVIdx, packetStream, packet.pts, &multiContextLastPts[cAVIdx]))
+				{
+					multiContextLastPts[cAVIdx] = INVALID_PTS_VALUE;
+				}
+			}
+			else if (hlsRoute.stray)
+			{
+				multiContextLastPts[cAVIdx] = calcStrayPts(hlsTimeline, cAVIdx, packetStream, packet.pts);
+			}
+			/* else the remainder of a replaced stream: its time is that of
+			 * a section already left and says nothing about the context */
 			ffmpeg_printf(200, "Ctx %d PTS: %"PRId64" PTS[1] %"PRId64"\n", cAVIdx, multiContextLastPts[cAVIdx], multiContextLastPts[1]);
 
 			reset_finish_timeout();
 
-			if (avContextTab[cAVIdx]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
+			if (hlsRoute.write || packetStream->discard != AVDISCARD_ALL)
 			{
 				if (context->manager->video->Command(context, MANAGER_GET_TRACK, &videoTrack) < 0)
 				{
@@ -2053,7 +2635,7 @@ static void FFMPEGThread(Context_t *context)
 
 			ffmpeg_printf(200, "packet.size %d - index %d\n", packet.size, pid);
 
-			if (videoTrack && (videoTrack->AVIdx == (int)cAVIdx) && (videoTrack->Id == pid))
+			if (videoTrack && (hlsRoute.active ? (hlsRoute.write && hlsRoute.kind == HLS_TL_VIDEO) : ((videoTrack->AVIdx == (int)cAVIdx) && (videoTrack->Id == pid))))
 			{
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 34, 100)
 				AVCodecContext *codec_context = videoTrack->avCodecCtx;
@@ -2074,8 +2656,8 @@ static void FFMPEGThread(Context_t *context)
 #endif
 					{
 						bool skipPacket = false;
-						currentVideoPts = videoTrack->pts = pts = calcPts(cAVIdx, videoTrack->stream, packet.pts);
-						videoTrack->dts = dts = calcPts(cAVIdx, videoTrack->stream, packet.dts);
+						currentVideoPts = videoTrack->pts = pts = calcRoutedPts(&hlsRoute, cAVIdx, videoTrack->stream, packet.pts);
+						videoTrack->dts = dts = calcRoutedPts(&hlsRoute, cAVIdx, videoTrack->stream, packet.dts);
 						if (hls_ad_debug.enabled)
 						{
 							__typeof__(get_codecpar(videoTrack->stream)) videoPar = videoTrack->stream ? get_codecpar(videoTrack->stream) : NULL;
@@ -2147,11 +2729,11 @@ static void FFMPEGThread(Context_t *context)
 						}
 					}
 			}
-			else if (audioTrack && (audioTrack->AVIdx == (int)cAVIdx) && (audioTrack->Id == pid))
+			else if (audioTrack && (hlsRoute.active ? (hlsRoute.write && hlsRoute.kind == HLS_TL_AUDIO) : ((audioTrack->AVIdx == (int)cAVIdx) && (audioTrack->Id == pid))))
 			{
 				uint8_t skipPacket = 0;
-				currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, audioTrack->stream, packet.pts);
-				dts = calcPts(cAVIdx, audioTrack->stream, packet.dts);
+				currentAudioPts = audioTrack->pts = pts = calcRoutedPts(&hlsRoute, cAVIdx, audioTrack->stream, packet.pts);
+				dts = calcRoutedPts(&hlsRoute, cAVIdx, audioTrack->stream, packet.dts);
 				if (hls_ad_debug.enabled)
 				{
 					__typeof__(get_codecpar(audioTrack->stream)) audioPar = audioTrack->stream ? get_codecpar(audioTrack->stream) : NULL;
@@ -2560,7 +3142,7 @@ static void FFMPEGThread(Context_t *context)
 									((AVStream *) audioTrack->stream)->time_base.num * (int64_t)out_sample_rate * c->sample_rate);
 						}
 
-						currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, audioTrack->stream, next_out_pts);
+						currentAudioPts = audioTrack->pts = pts = calcRoutedPts(&hlsRoute, cAVIdx, audioTrack->stream, next_out_pts);
 						/* extended_data: data[] holds only 8 planes */
 						out_samples = swr_convert(swr, &output[0], out_samples, (const uint8_t **) decoded_frame->extended_data, in_samples);
 
@@ -2665,7 +3247,7 @@ static void FFMPEGThread(Context_t *context)
 					}
 				}
 			}
-			else if (subtitleTrack && (subtitleTrack->Id == pid))
+			else if (subtitleTrack && (subtitleTrack->Id == pid) && (!hlsRoute.active || subtitleTrack->stream == packetStream))
 			{
 				int64_t duration = -1;
 				pts = calcPts(cAVIdx, subtitleTrack->stream, packet.pts);
@@ -2786,6 +3368,8 @@ static void FFMPEGThread(Context_t *context)
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 34, 100)
 	mpeg4p2_context_close(mpeg4p2_context);
 #endif
+
+	hls_timeline_free(hlsTimeline);
 
 	context->playback->isPlaying = 0;
 	seek_target_seconds = 0;
@@ -3733,6 +4317,9 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
 		return cERR_CONTAINER_FFMPEG_ERR;
 	}
 
+	/* the tracks of the playback before are gone, and so are their readers */
+	hlsFreeRetired();
+
 	/* initialize ffmpeg */
 	wrapped_register_all();
 	avformat_network_init();
@@ -4186,6 +4773,11 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 		int32_t best_video_idx = -1;
 		int32_t is_adaptive = isAdaptiveInput(avContext);
 
+		if (initial)
+		{
+			hlsInitialStreams[cAVIdx] = avContext->nb_streams;
+		}
+
 		ffmpeg_printf(1, "cAVIdx[%d]: number of streams: %d\n", cAVIdx, avContext->nb_streams);
 
 		if (is_adaptive)
@@ -4295,6 +4887,15 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 			AVStream *stream = avContext->streams[n];
 			int32_t version = 0;
 			char *encoding = NULL;
+
+			if (!initial && n >= hlsInitialStreams[cAVIdx] && hlsByType)
+			{
+				/* A stream that came up after the open carries a later section
+				 * of the same programme. The play thread hands the running
+				 * tracks over to it; as a track of its own it would only
+				 * double them, and its discard flag is the play thread's. */
+				continue;
+			}
 
 			if (nb_stream_indexes > 0 && stream_index != NULL)
 			{
@@ -5316,7 +5917,7 @@ static int32_t container_ffmpeg_switch_subtitle(Context_t *context, int32_t *arg
  * I do not free the string here because this is the wrong way. The mechanism
  * should be changed, or e2 should pass it in a different way...
  */
-static int32_t container_ffmpeg_get_info(Context_t *context, char **infoString)
+static int32_t getInfoLocked(Context_t *context, char **infoString)
 {
 	Track_t *videoTrack = NULL;
 	Track_t *audioTrack = NULL;
@@ -5370,7 +5971,21 @@ static int32_t container_ffmpeg_get_info(Context_t *context, char **infoString)
 	return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-static int container_ffmpeg_get_metadata(Context_t *context, char ***p)
+/* Asked for by threads other than the play thread. The stream a track is
+ * fed from may be another one after a hand-over, which happens with the
+ * container mutex held, so the metadata is read with it held as well. */
+static int32_t container_ffmpeg_get_info(Context_t *context, char **infoString)
+{
+	int32_t ret;
+
+	getMutex(__FILE__, __FUNCTION__, __LINE__);
+	ret = getInfoLocked(context, infoString);
+	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+
+	return ret;
+}
+
+static int getMetadataLocked(Context_t *context, char ***p)
 {
 	Track_t *videoTrack = NULL;
 	Track_t *audioTrack = NULL;
@@ -5387,6 +6002,11 @@ static int container_ffmpeg_get_metadata(Context_t *context, char ***p)
 	if (!p || *p)
 	{
 		fprintf(stderr, "BUG %s:%d\n", __func__, __LINE__);
+		return cERR_CONTAINER_FFMPEG_ERR;
+	}
+
+	if (!avContextTab[0])
+	{
 		return cERR_CONTAINER_FFMPEG_ERR;
 	}
 
@@ -5456,6 +6076,17 @@ static int container_ffmpeg_get_metadata(Context_t *context, char ***p)
 	}
 
 	return cERR_CONTAINER_FFMPEG_NO_ERROR;
+}
+
+static int container_ffmpeg_get_metadata(Context_t *context, char ***p)
+{
+	int ret;
+
+	getMutex(__FILE__, __FUNCTION__, __LINE__);
+	ret = getMetadataLocked(context, p);
+	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+
+	return ret;
 }
 
 static int container_ffmpeg_av_context(Context_t *context, AVFormatContext *ext_avContext)

@@ -29,7 +29,12 @@ typedef enum
 	MANAGER_UPDATED_TRACK_INFO,
 	MANAGER_REGISTER_UPDATED_TRACK_INFO,
 	MANAGER_REF_LIST,
-	MANAGER_REF_LIST_SIZE
+	MANAGER_REF_LIST_SIZE,
+	/* Audio and video manager: held by the play thread while it changes
+	 * what a track of the running playback says. No other command of the
+	 * manager in between. */
+	MANAGER_LOCK,
+	MANAGER_UNLOCK
 } ManagerCmd_t;
 
 typedef enum

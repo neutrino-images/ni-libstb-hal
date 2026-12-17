@@ -1307,12 +1307,16 @@ bool getvideo2(unsigned char *video, int xres, int yres)
 		perror(videosnapshot);
 		return ret;
 	}
-	ssize_t r = read(fd_video, video, xres * yres * 3);
-	if (r)
-	{
-		ret = true;
-	}
+	const size_t want = (size_t) xres * yres * 3;
+	const ssize_t r = read(fd_video, video, want);
 	close(fd_video);
+	if (r <= 0)
+		return ret;
+	/* A short frame is kept with the rest cleared, so that no byte of the
+	   buffer goes on as malloc() left it. */
+	if ((size_t) r < want)
+		memset(video + r, 0, want - (size_t) r);
+	ret = true;
 	return ret;
 }
 static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int dw, int dh, AVPixelFormat sfmt)
@@ -1501,10 +1505,6 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 	if (xres < 1 || yres < 1)
 		get_video = false;
 
-
-	if (!get_video && !get_osd)
-		return false;
-
 	int osd_w = 0;
 	int osd_h = 0;
 	int bits_per_pixel = 0;
@@ -1519,6 +1519,10 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 			yres = osd_h;
 		}
 	}
+	/* Neither a video frame nor an OSD of 32 bits: nothing would be written
+	   into the buffer below, and it would go back as malloc() left it. */
+	if (!get_video && !get_osd)
+		return false;
 	/* The grab below is the picture as it is displayed, and the decoded size
 	   of an SD picture is 720 x 576 whatever its shape: a picture of the
 	   video's size takes its width from the aspect the decoder reports (the

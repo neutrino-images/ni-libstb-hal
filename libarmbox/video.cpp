@@ -1553,7 +1553,10 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 		const int grab_h = 1080; //hd51 video0 is always 1920x1080
 		unsigned char *video_src = (unsigned char *)malloc(grab_w * grab_h * 3);
 		if (video_src == NULL)
+		{
+			free(out_data);
 			return false;
+		}
 		if (getvideo2(video_src, grab_w, grab_h) == false)
 		{
 			free(out_data);

@@ -162,6 +162,29 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
 	return ret;
 }
 
+/* An Annex B start code at the start of the data: 00 00 01 or 00 00 00 01. */
+static int HasStartCode(const uint8_t *data, unsigned int size)
+{
+	return data && ((size > 2 && !data[0] && !data[1] && data[2] == 1) ||
+			(size > 3 && !data[0] && !data[1] && !data[2] && data[3] == 1));
+}
+
+/* A VPS, SPS or PPS behind one of the start codes of an Annex B packet. */
+static int HasParameterSets(const uint8_t *data, unsigned int size)
+{
+	unsigned int i;
+	for (i = 0; i + 3 < size; i++)
+	{
+		if (!data[i] && !data[i + 1] && data[i + 2] == 1)
+		{
+			int type = (data[i + 3] >> 1) & 0x3f;
+			if (type == 32 || type == 33 || type == 34)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 static int reset()
 {
 	initialHeader = 1;
@@ -206,22 +229,33 @@ static int writeData(WriterAVCallData_t *call)
 		return 0;
 	}
 
-	if (call->InfoFlags & 0x1) // TS container
+	/* Annex B: from a TS container with Annex B or no extradata, with
+	 * Annex B extradata, or without extradata and with a start code at the
+	 * start of the packet (raw .hevc, RTSP, AVI). The TS flag alone
+	 * (AVFMT_TS_DISCONT) is also set by the HLS demuxer for fMP4/CMAF,
+	 * whose HEVC is hvcC with length prefixes. */
+	int ts = (call->InfoFlags & 0x1) &&
+		(call->private_size == 0 || HasStartCode(call->private_data, call->private_size));
+	if (ts || HasStartCode(call->private_data, call->private_size) ||
+		(call->private_size == 0 && CodecData == NULL && HasStartCode(call->data, call->len)))
 	{
 		h265_printf(10, "H265 simple inject method!\n");
 		uint32_t FakeStartCode = (call->Version << 8) | PES_VERSION_FAKE_START_CODE;
 
 		iov[ic++].iov_base = PesHeader;
-		initialHeader = 0;
-		if (initialHeader)
-		{
-			initialHeader = 0;
-			iov[ic].iov_base  = call->private_data;
-			iov[ic++].iov_len = call->private_size;
-		}
 
 		iov[ic].iov_base = "";
 		iov[ic++].iov_len = 1;
+
+		/* outside TS the parameter sets can be in the extradata only (the
+		 * sprop sets of RTSP): sent once, unless the packet has its own */
+		if (!ts && initialHeader && call->private_size &&
+			!HasParameterSets(call->data, call->len))
+		{
+			iov[ic].iov_base  = call->private_data;
+			iov[ic++].iov_len = call->private_size;
+		}
+		initialHeader = 0;
 
 		iov[ic].iov_base  = call->data;
 		iov[ic++].iov_len = call->len;

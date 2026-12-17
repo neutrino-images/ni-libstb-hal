@@ -1676,9 +1676,20 @@ static void FFMPEGThread(Context_t *context)
 
 		if (!isWaitingForFinish)
 		{
+			void *readStamp = context->playback->stamp;
 			releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 			ffmpegStatus = av_read_frame(avContextTab[cAVIdx], &packet);
 			getMutex(__FILE__, __FUNCTION__, __LINE__);
+			/* a jump while reading (PlaybackSeek, a new stamp): the packet
+			 * is from before it; written after the output's clear, it
+			 * was the first audio there (unbuffered output, which has no
+			 * stamp check of its own) */
+			if (ffmpegStatus == 0 && (context->playback->isSeeking || readStamp != context->playback->stamp))
+			{
+				wrapped_packet_unref(&packet);
+				releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+				continue;
+			}
 		}
 
 		if (!isWaitingForFinish && (ffmpegStatus == 0))

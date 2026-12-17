@@ -984,6 +984,13 @@ static int Write(Context_t *context, void *_out)
 		out->len, out->extralen, out->pts, out->frameRate);
 	linuxdvb_printf(20, "v%d a%d\n", video, audio);
 
+	/* a jump in progress (PlaybackSeek: from the clear until the new
+	 * target is set): what comes now was read before it. Written into
+	 * the cleared decoder it played from the old place, and the clock
+	 * and a relative jump took its PTS (as linuxdvb_buffering.c skips) */
+	if (context->playback && context->playback->isSeeking)
+		return cERR_LINUXDVB_NO_ERROR;
+
 	if (video)
 	{
 		getLinuxDVBMutex();

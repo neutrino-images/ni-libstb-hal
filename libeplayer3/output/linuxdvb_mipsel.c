@@ -76,6 +76,14 @@ struct DVBApiVideoInfo_s
 };
 static struct DVBApiVideoInfo_s videoInfo = {-1, -1, -1, -1, -1};
 
+/* What LinuxDvbStop() still has to do for a device: stop the decoder,
+ * which runs (or is held) since the open or its last PLAY, and give the
+ * source back to the demux, which the open set to memory. A stop is
+ * followed by a close, whose LinuxDvbStop() ran every step a second time
+ * on the stopped decoders (a driver crash on close is reported for Vu+). */
+static bool videoRunning, audioRunning;
+static bool videoOnMemory, audioOnMemory;
+
 unsigned long long int sCURRENT_PTS = 0;
 bool isBufferedOutput = false;
 
@@ -330,6 +338,8 @@ int LinuxDvbOpen(Context_t *context __attribute__((unused)), char *type)
 		{
 			linuxdvb_err("VIDEO_FREEZE: ERROR %d, %s\n", errno, strerror(errno));
 		}
+		videoRunning = true;
+		videoOnMemory = true;
 
 		if (isBufferedOutput)
 			LinuxDvbBuffOpen(context, type, videofd, &LinuxDVBmutex);
@@ -358,6 +368,8 @@ int LinuxDvbOpen(Context_t *context __attribute__((unused)), char *type)
 		{
 			linuxdvb_err("AUDIO_PAUSE: ERROR %d, %s\n", errno, strerror(errno));
 		}
+		audioRunning = true;
+		audioOnMemory = true;
 
 		if (isBufferedOutput)
 			LinuxDvbBuffOpen(context, type, audiofd, &LinuxDVBmutex);
@@ -446,6 +458,7 @@ int LinuxDvbPlay(Context_t *context, char *type)
 		}
 		free(Encoding);
 
+		videoRunning = true;
 		if (0 != ioctl(videofd, VIDEO_PLAY))
 		{
 			linuxdvb_err("VIDEO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
@@ -491,6 +504,7 @@ int LinuxDvbPlay(Context_t *context, char *type)
 			}
 		}
 
+		audioRunning = true;
 		if (ioctl(audiofd, AUDIO_PLAY) < 0)
 		{
 			linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
@@ -525,44 +539,61 @@ int LinuxDvbStop(Context_t *context __attribute__((unused)), char *type)
 	   before taking the mutex: that write returns, the writer sees
 	   PlaybackDieNow (set by PlaybackStop) and lets go of the mutex. Both
 	   buffers, whichever type is stopped: the writer may wait on the other. */
-	if (videofd != -1)
+	if (videofd != -1 && videoRunning)
 		ioctl(videofd, VIDEO_CLEAR_BUFFER);
-	if (audiofd != -1)
+	if (audiofd != -1 && audioRunning)
 		ioctl(audiofd, AUDIO_CLEAR_BUFFER);
 
 	getLinuxDVBMutex();
 
+	/* each step once: a stopped decoder is left alone (see videoRunning) */
 	if (video && videofd != -1)
 	{
-		if (ioctl(videofd, VIDEO_CLEAR_BUFFER) == -1)
+		if (videoRunning)
 		{
-			linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
-		}
+			videoRunning = false;
+			if (ioctl(videofd, VIDEO_CLEAR_BUFFER) == -1)
+			{
+				linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+			}
 
-		if (ioctl(videofd, VIDEO_STOP) == -1)
+			if (ioctl(videofd, VIDEO_STOP) == -1)
+			{
+				linuxdvb_err("VIDEO_STOP: ERROR %d, %s\n", errno, strerror(errno));
+				ret = cERR_LINUXDVB_ERROR;
+			}
+
+			ioctl(videofd, VIDEO_SLOWMOTION, 0);
+			ioctl(videofd, VIDEO_FAST_FORWARD, 0);
+		}
+		if (videoOnMemory)
 		{
-			linuxdvb_err("VIDEO_STOP: ERROR %d, %s\n", errno, strerror(errno));
-			ret = cERR_LINUXDVB_ERROR;
+			videoOnMemory = false;
+			ioctl(videofd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
 		}
-
-		ioctl(videofd, VIDEO_SLOWMOTION, 0);
-		ioctl(videofd, VIDEO_FAST_FORWARD, 0);
-		ioctl(videofd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
 	}
 
 	if (audio && audiofd != -1)
 	{
-		if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) == -1)
+		if (audioRunning)
 		{
-			linuxdvb_err("AUDIO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
-		}
+			audioRunning = false;
+			if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) == -1)
+			{
+				linuxdvb_err("AUDIO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+			}
 
-		if (ioctl(audiofd, AUDIO_STOP) == -1)
-		{
-			linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
-			ret = cERR_LINUXDVB_ERROR;
+			if (ioctl(audiofd, AUDIO_STOP) == -1)
+			{
+				linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
+				ret = cERR_LINUXDVB_ERROR;
+			}
 		}
-		ioctl(audiofd, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX);
+		if (audioOnMemory)
+		{
+			audioOnMemory = false;
+			ioctl(audiofd, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX);
+		}
 	}
 
 	releaseLinuxDVBMutex();

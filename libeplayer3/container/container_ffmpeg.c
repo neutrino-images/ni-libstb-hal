@@ -1436,6 +1436,16 @@ static void FFMPEGThread(Context_t *context)
 	g_context = context;
 
 	SwrContext *swr = NULL;
+	/* input format the resampler was set up for */
+	int32_t swr_in_channels = 0;
+	int32_t swr_in_rate = 0;
+	int32_t swr_in_format = -1;
+	/* the resampler has got a timestamp to count on from */
+	int32_t swr_has_pts = 0;
+	/* timestamp of the last packet the audio decoder has taken */
+	int64_t decoder_pkt_pts = AV_NOPTS_VALUE;
+	/* the PCM writer has to renew its header with the next frame it gets */
+	int32_t renew_pcm_header = 0;
 	AVFrame *decoded_frame = NULL;
 	int32_t out_sample_rate = 44100;
 	int32_t out_channels = 2;
@@ -1995,6 +2005,8 @@ static void FFMPEGThread(Context_t *context)
 					if (restart_audio_resampling)
 					{
 						restart_audio_resampling = 0;
+						renew_pcm_header = 1;
+						decoder_pkt_pts = AV_NOPTS_VALUE;
 						swr_error_logged = 0;
 						if (swr)
 						{
@@ -2042,20 +2054,18 @@ static void FFMPEGThread(Context_t *context)
 						if (ret >= 0)
 						{
 							packet.size = 0;
+							decoder_pkt_pts = packet.pts;
 						}
 
 						ret = avcodec_receive_frame(c, decoded_frame);
 						if (ret < 0)
 						{
+							/* EAGAIN, EOF, or a broken frame: only this frame is
+							   lost, the decoder goes on with the next one, and a
+							   packet it has refused is still to be sent */
 							if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-							{
-								restart_audio_resampling = 1;
-								break;
-							}
-							else
-							{
-								continue;
-							}
+								ffmpeg_printf(10, "avcodec_receive_frame: %d\n", ret);
+							continue;
 						}
 #else
 						int32_t got_frame = 0;
@@ -2076,8 +2086,27 @@ static void FFMPEGThread(Context_t *context)
 #endif
 
 						int32_t e = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+						const int32_t frame_channels = decoded_frame->ch_layout.nb_channels;
+#else
+						const int32_t frame_channels = decoded_frame->channels;
+#endif
+						/* the resampler is set up for the format of the first
+						   frame: a stream that changes its channels or rate
+						   (5.1 to stereo at a programme change) needs a new one */
+						if (swr && (frame_channels != swr_in_channels || decoded_frame->sample_rate != swr_in_rate || decoded_frame->format != swr_in_format))
+						{
+							ffmpeg_printf(10, "audio format changed, new resampler\n");
+							swr_free(&swr);
+							swr = NULL;
+							renew_pcm_header = 1;
+						}
 						if (!swr)
 						{
+							swr_in_channels = frame_channels;
+							swr_in_rate = decoded_frame->sample_rate;
+							swr_in_format = decoded_frame->format;
+							swr_has_pts = 0;
 							if (insert_pcm_as_lpcm)
 							{
 								out_sample_rate = 48000;
@@ -2186,15 +2215,36 @@ static void FFMPEGThread(Context_t *context)
 							ffmpeg_err("av_samples_alloc: %d\n", -e);
 							continue;
 						}
-						int64_t next_in_pts = av_rescale(wrapped_frame_get_best_effort_timestamp(decoded_frame),
-								((AVStream *) audioTrack->stream)->time_base.num * (int64_t)out_sample_rate * c->sample_rate,
-								((AVStream *) audioTrack->stream)->time_base.den);
-						int64_t next_out_pts = av_rescale(swr_next_pts(swr, next_in_pts),
-								((AVStream *) audioTrack->stream)->time_base.den,
-								((AVStream *) audioTrack->stream)->time_base.num * (int64_t)out_sample_rate * c->sample_rate);
+						int64_t best_effort_ts = wrapped_frame_get_best_effort_timestamp(decoded_frame);
+						/* a decoder that makes several frames of one packet
+						   (WMA Pro) can leave all of them without a timestamp:
+						   a new resampler then starts from the packet's one */
+						if (best_effort_ts == AV_NOPTS_VALUE && !swr_has_pts)
+						{
+							best_effort_ts = decoder_pkt_pts;
+						}
+						/* a missing timestamp goes to swr_next_pts() as INT64_MIN,
+						   which counts on from the samples converted since the last
+						   known one; rescaled it would be taken as a real time */
+						int64_t next_in_pts = INT64_MIN;
+						int64_t next_out_pts = AV_NOPTS_VALUE;
+						if (best_effort_ts != AV_NOPTS_VALUE)
+						{
+							next_in_pts = av_rescale(best_effort_ts,
+									((AVStream *) audioTrack->stream)->time_base.num * (int64_t)out_sample_rate * c->sample_rate,
+									((AVStream *) audioTrack->stream)->time_base.den);
+							swr_has_pts = 1;
+						}
+						if (swr_has_pts)
+						{
+							next_out_pts = av_rescale(swr_next_pts(swr, next_in_pts),
+									((AVStream *) audioTrack->stream)->time_base.den,
+									((AVStream *) audioTrack->stream)->time_base.num * (int64_t)out_sample_rate * c->sample_rate);
+						}
 
 						currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, audioTrack->stream, next_out_pts);
-						out_samples = swr_convert(swr, &output[0], out_samples, (const uint8_t **) &decoded_frame->data[0], in_samples);
+						/* extended_data: data[] holds only 8 planes */
+						out_samples = swr_convert(swr, &output[0], out_samples, (const uint8_t **) decoded_frame->extended_data, in_samples);
 
 						/* resampled PCM: rebuild pcmExtradata from decode context */
 						memset(&pcmExtradata, 0, sizeof(pcmExtradata));
@@ -2222,6 +2272,14 @@ static void FFMPEGThread(Context_t *context)
 						avOut.height     = 0;
 						avOut.type       = "audio";
 
+						/* the PCM writer renews its header and time base only on
+						   bResampling: the packet that asked for it may have given
+						   no frame, so keep the request until a frame is written */
+						if (renew_pcm_header && !context->playback->BackWard)
+						{
+							renew_pcm_header = 0;
+							pcmExtradata.bResampling = 1;
+						}
 						if (!context->playback->BackWard && Write(context->output->audio->Write, context, &avOut, pts) < 0)
 						{
 							ffmpeg_err("writing data to audio device failed\n");

@@ -114,6 +114,20 @@ static int64_t latestPts = 0;
 
 static int32_t restart_audio_resampling = 0;
 
+/* Stall watchdog of http(s) contexts: one av_read_frame() that runs longer
+ * than the limit of its context is ended through the interrupt callback
+ * (hls.c skips failing segments and reloads the playlist, http reconnects
+ * with growing waits, all within one read). A limit of 0: not armed. 32 bit
+ * values only: the callback may run in another thread. */
+static uint32_t readStallLimitMs[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
+static volatile uint32_t readStallStartMs = 0;
+static volatile uint32_t readStallActiveMs = 0; /* limit of the running read */
+
+static uint32_t read_stall_now_ms(void)
+{
+	return (uint32_t)(av_gettime_relative() / 1000);
+}
+
 static off_t seek_target_bytes = 0;
 static int32_t do_seek_target_bytes = 0;
 
@@ -1705,7 +1719,15 @@ static void FFMPEGThread(Context_t *context)
 			g_checkStamp = bufferSize == 0;
 			g_readStamp = readStamp;
 			releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+			readStallStartMs = read_stall_now_ms();
+			readStallActiveMs = readStallLimitMs[cAVIdx];
 			ffmpegStatus = av_read_frame(avContextTab[cAVIdx], &packet);
+			if (ffmpegStatus < 0 && readStallActiveMs &&
+				read_stall_now_ms() - readStallStartMs > readStallActiveMs)
+			{
+				hal_info("[container_ffmpeg] no packet for more than %u s, read ended (%d)\n", readStallActiveMs / 1000, ffmpegStatus);
+			}
+			readStallActiveMs = 0;
 			getMutex(__FILE__, __FUNCTION__, __LINE__);
 			/* a jump while reading (PlaybackSeek, a new stamp): the packet
 			 * is from before it; written after the output's clear, it
@@ -2555,6 +2577,15 @@ static int32_t interrupt_cb(void *ctx)
 		return 1;
 	}
 	interruptAbortLogged = 0;
+	uint32_t stallLimit = readStallActiveMs;
+	if (stallLimit)
+	{
+		uint32_t now = read_stall_now_ms();
+		if (p->isPaused)
+			readStallStartMs = now; /* the time in pause does not count */
+		else if (now - readStallStartMs > stallLimit)
+			return 1;
+	}
 	if (p->openStartTimeUs > 0 && p->httpTimeout > 0)
 	{
 		/* Stalled connections are already cut by the per-request http "timeout"
@@ -2831,6 +2862,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 	AVDictionary *avio_opts = NULL;
 	AVDictionary **pavio_opts = NULL;
 	av_dict_copy(&avio_opts, g_avio_opts, 0);
+	readStallLimitMs[AVIdx] = 0;
 
 	if (context->playback && !context->playback->decryptionKeys[0])
 	{
@@ -3074,6 +3106,13 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 
 		sprintf(num, "%u000", context->playback->httpTimeout);
 		av_dict_set(&avio_opts, "timeout", num, 0); // default is 4s
+		/* a read that returns nothing for 3x the timeout, at least 60 s,
+		 * is ended; no timeout, no watchdog */
+		if (context->playback->httpTimeout)
+		{
+			uint64_t limit = (uint64_t)context->playback->httpTimeout * 3;
+			readStallLimitMs[AVIdx] = limit < 60000 ? 60000 : limit > INT32_MAX ? INT32_MAX : (uint32_t)limit;
+		}
 		av_dict_set(&avio_opts, "reconnect", "1", 0);
 		if (context->playback->isTSLiveMode) // special mode for live TS stream with skip packet
 		{

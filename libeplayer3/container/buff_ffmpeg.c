@@ -89,6 +89,14 @@ static int8_t is_finish_timeout()
 
 static void update_finish_timeout()
 {
+	/* paused: the PTS stands still on purpose (set_pause_timeout() has no
+	 * caller; a pause while a file read to its end waited here ended the
+	 * playback a second later) */
+	if (g_context && g_context->playback && g_context->playback->isPaused)
+	{
+		finishTimeout = 0;
+		return;
+	}
 	if (pauseTimeout == 0)
 	{
 		int64_t maxInjectedPts = update_max_injected_pts(-1);

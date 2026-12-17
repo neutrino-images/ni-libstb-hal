@@ -127,8 +127,15 @@ LATMContext *pLATMCtx = NULL;
 /* MISC Functions                */
 /* ***************************** */
 
-static int reset()
+/* reset() comes from the command thread while the play thread may be inside
+ * a write whose iovec points into pLATMCtx: it only leaves a request, the
+ * next writeData of the play thread takes it */
+static volatile int resetRequested = 0;
+
+static void takeReset(void)
 {
+	if (!__atomic_exchange_n(&resetRequested, 0, __ATOMIC_SEQ_CST))
+		return;
 	if (pLATMCtx)
 	{
 		free(pLATMCtx);
@@ -136,11 +143,17 @@ static int reset()
 	}
 	needInitHeader = true;
 	adtsMissingSyncLogCount = 0;
+}
+
+static int reset()
+{
+	__atomic_store_n(&resetRequested, 1, __ATOMIC_SEQ_CST);
 	return 0;
 }
 
 static int _writeData(WriterAVCallData_t *call, int type)
 {
+	takeReset();
 	aac_printf(10, "\n _writeData type[%d]\n", type);
 
 	if (call == NULL)
@@ -213,6 +226,7 @@ static int _writeData(WriterAVCallData_t *call, int type)
 
 static int writeDataADTS(WriterAVCallData_t *call)
 {
+	takeReset();
 	aac_printf(10, "\n");
 
 	if (call == NULL || call->data == NULL || call->len <= 0 || call->fd < 0)
@@ -272,6 +286,7 @@ static int writeDataADTS(WriterAVCallData_t *call)
 
 static int writeDataLATM(WriterAVCallData_t *call)
 {
+	takeReset();
 	aac_printf(10, "\n");
 
 	if (call == NULL)
@@ -295,10 +310,12 @@ static int writeDataLATM(WriterAVCallData_t *call)
 
 	if (!pLATMCtx)
 	{
-		pLATMCtx = malloc(sizeof(LATMContext));
-		memset(pLATMCtx, 0x00, sizeof(LATMContext));
-		pLATMCtx->mod = 14;
-		pLATMCtx->counter = 0;
+		pLATMCtx = calloc(1, sizeof(LATMContext));
+		if (pLATMCtx)
+		{
+			pLATMCtx->mod = 14;
+			pLATMCtx->counter = 0;
+		}
 	}
 
 	if (!pLATMCtx)

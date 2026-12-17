@@ -114,6 +114,12 @@ static int64_t latestPts = 0;
 
 static int32_t restart_audio_resampling = 0;
 
+/* An HLS stream may start with video only (an ad) and bring its audio later
+ * (Pluto TV): armed by the initial track update when an HLS input has no
+ * audio, the play thread then adds the track and opens the audio output on
+ * the first audio packet. */
+static volatile int32_t lateAudioArmed = 0;
+
 /* Stall watchdog of http(s) contexts: one av_read_frame() that runs longer
  * than the limit of its context is ended through the interrupt callback
  * (hls.c skips failing segments and reloads the playlist, http reconnects
@@ -1750,9 +1756,24 @@ static void FFMPEGThread(Context_t *context)
 	ffmpeg_printf(10, "bufferSize [%u]\n", bufferSize);
 
 	int8_t isWaitingForFinish = 0;
+	int32_t startLateAudio = 0;
 
 	while (context && context->playback && context->playback->isPlaying)
 	{
+		if (startLateAudio)
+		{
+			startLateAudio = 0;
+			/* outside the container lock: update_tracks takes it */
+			container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+			if (context->playback->isAudio && context->output->audio &&
+				context->output->audio->Command(context, OUTPUT_OPEN, "audio") == 0)
+			{
+				context->output->Command(context, OUTPUT_AVSYNC, NULL);
+				context->output->audio->Command(context, OUTPUT_PLAY, "audio");
+				hal_info("[container_ffmpeg] audio came after the start, output opened\n");
+			}
+		}
+
 		/* When user press PAUSE we call pause on AUDIO and VIDEO decoders,
 		 * we will not wait here because we can still fill
 		 * DVB drivers buffers at PAUSE time
@@ -1996,6 +2017,12 @@ static void FFMPEGThread(Context_t *context)
 			context->playback->readCount += packet.size;
 
 			int32_t pid = stream_track_id(cAVIdx, avContextTab[cAVIdx], avContextTab[cAVIdx]->streams[packet.stream_index]);
+			if (lateAudioArmed && cAVIdx == 0 &&
+				get_codecpar(avContextTab[0]->streams[packet.stream_index])->codec_type == AVMEDIA_TYPE_AUDIO)
+			{
+				lateAudioArmed = 0;
+				startLateAudio = 1;
+			}
 
 			multiContextLastPts[cAVIdx] = calcPts(cAVIdx, avContextTab[cAVIdx]->streams[packet.stream_index], packet.pts);
 			ffmpeg_printf(200, "Ctx %d PTS: %"PRId64" PTS[1] %"PRId64"\n", cAVIdx, multiContextLastPts[cAVIdx], multiContextLastPts[1]);
@@ -4899,6 +4926,9 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 			}
 		}
 	}
+
+	if (initial)
+		lateAudioArmed = avContextTab[0] && isHlsInput(avContextTab[0]) && !context->playback->isAudio;
 
 	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 

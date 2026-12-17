@@ -916,6 +916,12 @@ int LinuxDvbSwitch(Context_t *context, char *type)
 				{
 					linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
 				}
+				/* AUDIO_PLAY starts the decoder: hold it again while the
+				 * playback is paused, the continue releases it */
+				else if (context->playback && context->playback->isPaused && ioctl(audiofd, AUDIO_PAUSE, NULL) == -1)
+				{
+					linuxdvb_err("AUDIO_PAUSE: ERROR %d, %s\n", errno, strerror(errno));
+				}
 				free(Encoding);
 			}
 			else

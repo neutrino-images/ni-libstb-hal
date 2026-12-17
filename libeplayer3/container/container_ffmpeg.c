@@ -2820,6 +2820,29 @@ static void FFMPEGThread(Context_t *context)
 
 						ffmpeg_printf(200, "VideoTrack index = %d %" PRId64 "\n", pid, currentVideoPts);
 
+						/* A demuxer can replace the codec parameters of a stream while it
+						 * is read (an HLS subdemuxer reopened at a discontinuity copies the
+						 * new ones into the same stream), which frees the extradata the
+						 * track still points to. Take extradata, its size and the picture
+						 * size from the stream of this packet whenever they differ. */
+						{
+							__typeof__(get_codecpar(avContextTab[cAVIdx]->streams[packet.stream_index])) vpar = get_codecpar(avContextTab[cAVIdx]->streams[packet.stream_index]);
+							if (vpar->extradata != videoTrack->extraData || vpar->extradata_size != videoTrack->extraSize ||
+								(vpar->width > 0 && (vpar->width != videoTrack->width || vpar->height != videoTrack->height)))
+							{
+								printf("[eplayer3] video codec parameters changed: %dx%d -> %dx%d, extradata %d -> %d bytes\n",
+									videoTrack->width, videoTrack->height, vpar->width, vpar->height,
+									videoTrack->extraSize, vpar->extradata_size);
+								videoTrack->extraData = vpar->extradata;
+								videoTrack->extraSize = vpar->extradata_size;
+								if (vpar->width > 0)
+								{
+									videoTrack->width  = vpar->width;
+									videoTrack->height = vpar->height;
+								}
+							}
+						}
+
 						avOut.data       = packet.data;
 						avOut.len        = packet.size;
 						avOut.pts        = pts;

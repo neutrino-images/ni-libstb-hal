@@ -1104,8 +1104,10 @@ static int Write(Context_t *context, void *_out)
 		char *Encoding = NULL;
 		context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
 
+		/* sound alone: no video device open (a decoded track of a video
+		 * file, e.g. Vorbis, is no spectrum's) */
 		PcmTap_t tap = eplayer3_pcm_tap;
-		if (tap && Encoding && !strcmp(Encoding, "A_IPCM") && out->extralen >= sizeof(pcmPrivateData_t))
+		if (tap && videofd < 0 && Encoding && !strcmp(Encoding, "A_IPCM") && out->extralen >= sizeof(pcmPrivateData_t))
 		{
 			const pcmPrivateData_t *pd = (const pcmPrivateData_t *)out->extradata;
 			if (pd->bits_per_coded_sample == 16 && pd->channels > 0 && pd->sample_rate > 0)

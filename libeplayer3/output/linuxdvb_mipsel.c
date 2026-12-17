@@ -801,49 +801,56 @@ int LinuxDvbClear(Context_t *context __attribute__((unused)), char *type)
 int LinuxDvbPts(Context_t *context __attribute__((unused)), unsigned long long int *pts)
 {
 	int32_t ret = cERR_LINUXDVB_ERROR;
+	/* worked on locally: the position is asked for from several threads
+	 * at once (front end, end of file wait, relative seek), none may see
+	 * a raw decoder value before the checks below */
+	unsigned long long int cur = 0;
 
 	linuxdvb_printf(50, "\n");
 
 	// GET_PTS is immutable call, so it can be done in parallel to other requests
 	if (videofd > -1)
 	{
-		if (ioctl(videofd, VIDEO_GET_PTS, (void *)&sCURRENT_PTS))
+		if (ioctl(videofd, VIDEO_GET_PTS, (void *)&cur))
 			linuxdvb_err("VIDEO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
 		// a video decoder without a stream may answer 0 (audio only files):
 		// then the audio decoder's
-		else if (sCURRENT_PTS)
+		else if (cur)
 			ret = cERR_LINUXDVB_NO_ERROR;
 	}
 
 	if (ret != cERR_LINUXDVB_NO_ERROR)
 	{
-		if (audiofd > -1 && !ioctl(audiofd, AUDIO_GET_PTS, (void *)&sCURRENT_PTS))
+		cur = 0;
+		if (audiofd > -1 && !ioctl(audiofd, AUDIO_GET_PTS, (void *)&cur))
 		{
 			ret = cERR_LINUXDVB_NO_ERROR;
 			/* more than 2 s off the clock of what was written: the
 			 * decoder's answer is from before (Broadcom hd51: counted on
 			 * from the file before, or stale for a moment after a jump;
 			 * the position was off and the end of file came at once) */
-			if (sCURRENT_PTS && (swClockFirst >= 0 || swClockHeld > 0))
+			if (cur && (swClockFirst >= 0 || swClockHeld > 0))
 			{
-				int64_t d = (int64_t)sCURRENT_PTS - (int64_t)swClockPts();
+				int64_t d = (int64_t)cur - (int64_t)swClockPts();
 				if (d > 2 * 90000 || d < -2 * 90000)
-					sCURRENT_PTS = 0;
+					cur = 0;
 			}
 		}
 		else
 		{
+			cur = 0;
 			linuxdvb_err("AUDIO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
 		}
 	}
 
-	if (ret != cERR_LINUXDVB_NO_ERROR || !sCURRENT_PTS)
+	if (ret != cERR_LINUXDVB_NO_ERROR || !cur)
 	{
-		sCURRENT_PTS = swClockPts();
-		ret = sCURRENT_PTS ? cERR_LINUXDVB_NO_ERROR : ret;
+		cur = swClockPts();
+		ret = cur ? cERR_LINUXDVB_NO_ERROR : ret;
 	}
 
-	*((unsigned long long int *)pts) = (unsigned long long int)sCURRENT_PTS;
+	sCURRENT_PTS = cur;
+	*pts = cur;
 
 	return ret;
 }

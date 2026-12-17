@@ -211,8 +211,9 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 
 	if (command == MANAGER_LIST)
 	{
-		/* adds its tracks through this function */
 		container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+		/* the play thread may refresh the tracks meanwhile */
+		container_ffmpeg_tracks_lock();
 	}
 	if (locked)
 	{
@@ -363,6 +364,10 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 	if (locked)
 	{
 		pthread_mutex_unlock(&TracksMutex);
+	}
+	if (command == MANAGER_LIST)
+	{
+		container_ffmpeg_tracks_unlock();
 	}
 
 	video_mgr_printf(10, "returning %d\n", ret);

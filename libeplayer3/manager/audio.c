@@ -52,9 +52,9 @@ static Track_t *Tracks = NULL;
 static int TrackCount = 0;
 static int CurrentTrack = 0;    //TRACK[0] as default.
 
-/* The play thread may change what a track of the running playback says,
- * and other threads ask for the current track then. Taken after the lock
- * of the container if both are held. */
+/* The play thread may add the first track while the playback runs, or
+ * change what a track says, and other threads ask for the current track
+ * then. Taken after the lock of the container if both are held. */
 static pthread_mutex_t TracksMutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ***************************** */
@@ -210,8 +210,9 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 
 	if (command == MANAGER_LIST)
 	{
-		/* adds its tracks through this function */
 		container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+		/* the play thread may add a track or refresh them meanwhile */
+		container_ffmpeg_tracks_lock();
 	}
 	pthread_mutex_lock(&TracksMutex);
 
@@ -353,6 +354,10 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 	}
 
 	pthread_mutex_unlock(&TracksMutex);
+	if (command == MANAGER_LIST)
+	{
+		container_ffmpeg_tracks_unlock();
+	}
 
 	audio_mgr_printf(10, "returning %d\n", ret);
 

@@ -30,6 +30,9 @@ typedef struct Context_s
 } Context_t;
 
 int container_ffmpeg_update_tracks(Context_t *context, char *filename, int initial);
+/* held by whoever changes the track lists of the managers */
+void container_ffmpeg_tracks_lock(void);
+void container_ffmpeg_tracks_unlock(void);
 
 const char *GetGraphicSubPath();
 int32_t GetGraphicWindowWidth();

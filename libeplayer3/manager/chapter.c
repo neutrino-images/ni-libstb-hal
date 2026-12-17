@@ -189,7 +189,10 @@ static int Command(Context_t *context, ManagerCmd_t command, void *argument)
 		case MANAGER_LIST:
 		{
 			container_ffmpeg_update_tracks(context, context->playback->uri, 0);
+			/* the play thread may refresh the tracks meanwhile */
+			container_ffmpeg_tracks_lock();
 			*((char ***) argument) = (char **) ManagerList(context);
+			container_ffmpeg_tracks_unlock();
 			break;
 		}
 		case MANAGER_DEL:

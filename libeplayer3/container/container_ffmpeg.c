@@ -116,6 +116,11 @@ static AVDictionary *g_avio_opts = NULL;
 
 /* number of streams each input had when its tracks were set up */
 static uint32_t hlsInitialStreams[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
+/* The playlist each stream of an input comes from, -1 if not known, for
+ * the first hlsPlaylistCount streams. The HLS demuxer gives a stream the
+ * index of its playlist as id; updateTracksLocked() replaces that id. */
+static int32_t *hlsPlaylistOf[IPTV_AV_CONTEXT_MAX_NUM] = {NULL, NULL};
+static uint32_t hlsPlaylistCount[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 /* The inputs are such that they can be fed by stream type on one
  * timeline. Decided when the play thread starts, for the whole playback. */
 static int32_t hlsByType = 0;
@@ -1500,15 +1505,107 @@ static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts)
  * stream id: the timeline module names the stream that feeds each
  * decoder and the offset onto one continuous output timeline. */
 
-/* Returns 1 if the stream comes out of transport stream segments. The
- * HLS demuxer hands on what the demuxer of the segments states, also for
- * streams that come up later: 90 kHz in 33 bit, and the stream type of
- * the transport stream as codec tag. Audio without a container counts
- * the same way, but has no tag; fragmented MP4 counts otherwise. */
-static int32_t hlsTsTime(AVStream *stream)
+/* Note the playlist of the streams the input brought since the last
+ * call, before updateTracksLocked() changes their ids. An id that is not
+ * below 0x2000 was moved out of the way of another stream by the demuxer
+ * and names no playlist. */
+static void hlsNotePlaylists(uint32_t cAVIdx)
 {
-	return stream->pts_wrap_bits == 33 && stream->time_base.num == 1 && stream->time_base.den == 90000 &&
-		get_codecpar(stream)->codec_tag != 0;
+	AVFormatContext *avContext = avContextTab[cAVIdx];
+	int32_t *list;
+	uint32_t n;
+
+	if (avContext == NULL || hlsPlaylistCount[cAVIdx] >= avContext->nb_streams)
+	{
+		return;
+	}
+
+	list = realloc(hlsPlaylistOf[cAVIdx], avContext->nb_streams * sizeof(*list));
+	if (list == NULL)
+	{
+		/* the new streams stay without a playlist */
+		return;
+	}
+
+	hlsPlaylistOf[cAVIdx] = list;
+	for (n = hlsPlaylistCount[cAVIdx]; n < avContext->nb_streams; n += 1)
+	{
+		int id = avContext->streams[n]->id;
+
+		list[n] = isHlsInput(avContext) && id >= 0 && id < 0x2000 ? id : -1;
+	}
+	hlsPlaylistCount[cAVIdx] = avContext->nb_streams;
+}
+
+/* Only while no player thread runs. */
+static void hlsForgetPlaylists(void)
+{
+	uint32_t i;
+
+	for (i = 0; i < IPTV_AV_CONTEXT_MAX_NUM; i += 1)
+	{
+		free(hlsPlaylistOf[i]);
+		hlsPlaylistOf[i] = NULL;
+		hlsPlaylistCount[i] = 0;
+	}
+}
+
+/* 90 kHz in 33 bit: how the HLS demuxer hands on the time of transport
+ * stream segments, and of audio without a container as well */
+static int32_t hlsTsClock(AVStream *stream)
+{
+	return stream->pts_wrap_bits == 33 && stream->time_base.num == 1 && stream->time_base.den == 90000;
+}
+
+/* Video other than a picture attached to the stream: the cover picture
+ * of an ID3 tag of audio without a container comes as video as well. */
+static int32_t hlsMovingVideo(AVStream *stream)
+{
+	return get_codecpar(stream)->codec_type == AVMEDIA_TYPE_VIDEO && !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
+}
+
+/* Returns 1 if the stream comes out of transport stream segments. The
+ * demuxer of the segments states the stream type of the transport stream
+ * as codec tag, and the HLS demuxer hands it on, also for streams that
+ * come up later. Audio without a container has no tag; fragmented MP4
+ * counts time otherwise. A stream whose packets the demuxer met before
+ * its PMT keeps the tag 0 it had then: it counts if it is video, which
+ * audio without a container never brings apart from a cover picture, or
+ * if a stream of the same playlist shows the transport stream that way
+ * or by its tag. */
+static int32_t hlsTsTime(uint32_t cAVIdx, AVStream *stream)
+{
+	AVFormatContext *avContext = avContextTab[cAVIdx];
+	int32_t playlist;
+	uint32_t n;
+
+	if (!hlsTsClock(stream))
+	{
+		return 0;
+	}
+
+	if (get_codecpar(stream)->codec_tag != 0 || hlsMovingVideo(stream))
+	{
+		return 1;
+	}
+
+	if ((uint32_t)stream->index >= hlsPlaylistCount[cAVIdx] || (playlist = hlsPlaylistOf[cAVIdx][stream->index]) < 0)
+	{
+		return 0;
+	}
+
+	for (n = 0; n < hlsPlaylistCount[cAVIdx]; n += 1)
+	{
+		AVStream *other = avContext->streams[n];
+
+		if (hlsPlaylistOf[cAVIdx][n] == playlist && hlsTsClock(other) &&
+			(hlsMovingVideo(other) || (get_codecpar(other)->codec_type == AVMEDIA_TYPE_AUDIO && get_codecpar(other)->codec_tag != 0)))
+		{
+			return 1;
+		}
+	}
+
+	return 0;
 }
 
 /* Returns 1 if the inputs are what the handling of discontinuities is
@@ -1543,7 +1640,7 @@ static int32_t hlsFedByType(void)
 			AVStream *stream = avContext->streams[n];
 			enum AVMediaType type = get_codecpar(stream)->codec_type;
 
-			if ((type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO) && !hlsTsTime(stream))
+			if ((type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO) && !hlsTsTime(i, stream))
 			{
 				return 0;
 			}
@@ -1626,7 +1723,7 @@ static int64_t calcStrayPts(const HlsTimeline_t *timeline, uint32_t avContextIdx
 		return INVALID_PTS_VALUE;
 	}
 
-	if (!hls_timeline_locate(timeline, hlsRescale(stream, pts), hlsTsTime(stream) ? 33 : 0, &pts))
+	if (!hls_timeline_locate(timeline, hlsRescale(stream, pts), hlsTsTime(avContextIdx, stream) ? 33 : 0, &pts))
 	{
 		return INVALID_PTS_VALUE;
 	}
@@ -1960,8 +2057,9 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 		return;
 	}
 
+	hlsNotePlaylists(cAVIdx);
 	if ((get_codecpar(stream)->codec_type == AVMEDIA_TYPE_VIDEO || get_codecpar(stream)->codec_type == AVMEDIA_TYPE_AUDIO) &&
-		!hlsTsTime(stream))
+		!hlsTsTime(cAVIdx, stream))
 	{
 		/* a stream that came up later and is of another kind: not for the
 		 * timeline, its packets go the way they always went */
@@ -1969,7 +2067,7 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 	}
 	route->active = 1;
 
-	if ((uint32_t)stream->index >= hlsInitialStreams[cAVIdx] && hlsTsTime(stream))
+	if ((uint32_t)stream->index >= hlsInitialStreams[cAVIdx] && hlsTsTime(cAVIdx, stream))
 	{
 		/* the transport stream brought a stream, of whatever kind, that it
 		 * did not have when the input was opened: it has started over */
@@ -2052,7 +2150,7 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 	}
 
 	/* the wrap offset of the demuxer is known for transport stream time only */
-	if (hlsTsTime(stream))
+	if (hlsTsTime(cAVIdx, stream))
 	{
 		route->wrap_bits = 33;
 	}
@@ -4473,6 +4571,7 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
 
 	/* the tracks of the playback before are gone, and so are their readers */
 	hlsFreeRetired();
+	hlsForgetPlaylists();
 
 	/* initialize ffmpeg */
 	wrapped_register_all();
@@ -4960,7 +5059,9 @@ static int32_t updateTracksLocked(Context_t *context, char *filename, int32_t in
 		if (initial)
 		{
 			hlsInitialStreams[cAVIdx] = avContext->nb_streams;
+			hlsPlaylistCount[cAVIdx] = 0;
 		}
+		hlsNotePlaylists(cAVIdx);
 
 		ffmpeg_printf(1, "cAVIdx[%d]: number of streams: %d\n", cAVIdx, avContext->nb_streams);
 

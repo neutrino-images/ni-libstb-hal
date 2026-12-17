@@ -4128,6 +4128,22 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 			av_dict_set(&avio_opts, "reconnect_at_eof", "1", 0);
 			av_dict_set(&avio_opts, "reconnect_streamed", "1", 0);
 		}
+		/* Options of hls demuxers that offer them; an ffmpeg without them
+		 * leaves them unused.
+		 * best_variant_only: load and probe only the variant with the
+		 * highest bandwidth (and its renditions), as the program with the
+		 * highest bitrate is played anyway.
+		 * disc_continuous: timestamps run on across discontinuities, per
+		 * playlist. A new clip of a stitched stream (ad breaks) starts at
+		 * a timestamp of its own; when that lies ahead of where the old
+		 * one ended, the decoders wait for the gap, the position stands
+		 * still and the frontend restarts the stream.
+		 * live_start_future: a live window that begins at the current time
+		 * (segments made on request) is started at its second newest
+		 * segment instead of at the edge where segments expire. */
+		av_dict_set(&avio_opts, "best_variant_only", "1", 0);
+		av_dict_set(&avio_opts, "disc_continuous", "1", 0);
+		av_dict_set(&avio_opts, "live_start_future", "1", 0);
 	}
 
 	pavio_opts = &avio_opts;

@@ -172,13 +172,16 @@ static int writeData(WriterAVCallData_t *call)
 		iov[0].iov_len += sizeof(Vc1FrameStartCode);
 	}
 
+	/* iov can point into videocodecdata.data: free it after the write */
+	int ret = call->WriteV(call->fd, iov, ic);
+
 	if (videocodecdata.data)
 	{
 		free(videocodecdata.data);
 		videocodecdata.data = NULL;
 	}
 
-	return call->WriteV(call->fd, iov, ic);
+	return ret;
 }
 
 /* ***************************** */

@@ -860,13 +860,84 @@ void cCA::extractPids(eDVBCISlot *slot)
 }
 #endif
 
+/*
+ * A frontend fed through a vtuner device (named "remote tuner <n>" by
+ * neutrino's tuner sharing) has no tuner input of its own in the tsmux:
+ * its stream reaches the CI as VTUNER<n>. Returns that name if the
+ * frontend is such a vtuner and the CI slot offers it, else "".
+ */
+static std::string vtunerSource(int slot, int frontend)
+{
+	std::string ret;
+	FILE *f = fopen("/proc/bus/nim_sockets", "r");
+	if (!f)
+		return ret;
+	char line[256];
+	int socket_no = -1, dev = -1, vtuner = -1;
+	bool done = false;
+	while (!done)
+	{
+		bool eof = !fgets(line, sizeof(line), f);
+		int n;
+		if (eof || sscanf(line, "NIM Socket %d:", &n) == 1)
+		{
+			/* end of the previous socket's block */
+			if (vtuner >= 0 && (dev >= 0 ? dev : socket_no) == frontend)
+				done = true;
+			else
+			{
+				socket_no = n;
+				dev = vtuner = -1;
+			}
+			if (eof)
+				break;
+			continue;
+		}
+		int v;
+		if (sscanf(line, " Name: remote tuner %d", &v) == 1)
+			vtuner = v;
+		sscanf(line, " Frontend_Device: %d", &dev);
+	}
+	fclose(f);
+	if (!done)
+		return ret;
+
+	char name[16], buf[64], choices[256] = "";
+	snprintf(name, sizeof(name), "VTUNER%d", vtuner);
+	snprintf(buf, sizeof(buf), "/proc/stb/tsmux/ci%d_input_choices", slot);
+	f = fopen(buf, "r");
+	if (!f)
+		return ret;
+	if (!fgets(choices, sizeof(choices), f))
+		choices[0] = 0;
+	fclose(f);
+	/* whole word only: VTUNER1 must not match VTUNER10 */
+	size_t len = strlen(name);
+	for (char *p = strstr(choices, name); p; p = strstr(p + 1, name))
+	{
+		if ((p == choices || p[-1] == ' ') && (p[len] == 0 || p[len] == ' ' || p[len] == '\n'))
+		{
+			ret = name;
+			break;
+		}
+	}
+	return ret;
+}
+
 void cCA::setSource(eDVBCISlot *slot)
 {
 	char buf[64];
 	snprintf(buf, 64, "/proc/stb/tsmux/ci%d_input", slot->slot);
+	std::string vtuner = vtunerSource(slot->slot, slot->source);
 	FILE *ci = fopen(buf, "wb");
 
-	if (ci > (void *)0)
+	if (ci > (void *)0 && !vtuner.empty())
+	{
+		printf("%s set ci%d_input to %s (frontend %d)\n", FILENAME, slot->slot, vtuner.c_str(), slot->source);
+		fprintf(ci, "%s", vtuner.c_str());
+		fclose(ci);
+	}
+	else if (ci > (void *)0)
 	{
 		switch (slot->source)
 		{

@@ -1534,6 +1534,143 @@ static void mpegts_latm_codec_fix(AVFormatContext *avContext)
 	}
 }
 
+/* Some muxers stamp AAC (and DTS) frames from a coarse clock (1 ms in mkv,
+ * some HLS/TS), so the PES PTS jitter around the real sample position
+ * (e.g. a +-15 ms sawtooth). Broadcom decoders do their timing per PES and
+ * answer such jumps with gaps or drops: an audible periodic stutter. The PTS
+ * of these frames are generated from the number of samples written instead,
+ * the stream PTS only (re)synchronizes when it is more than 200 ms off
+ * (a DASH remux can leave it 80 ms off the sample count). */
+#define AUDIO_PTS_DEJITTER_MS 200
+
+typedef struct
+{
+	int64_t  anchorPts;  // 90 kHz, INVALID_PTS_VALUE - not synchronized
+	int64_t  samples;    // samples written since anchorPts
+	int32_t  sampleRate;
+	int32_t  trackId;
+	uint32_t avIdx;
+} AudioPtsDejitter_t;
+
+static void audio_pts_dejitter_reset(AudioPtsDejitter_t *s)
+{
+	s->anchorPts  = INVALID_PTS_VALUE;
+	s->samples    = 0;
+	s->sampleRate = 0;
+	s->trackId    = -1;
+	s->avIdx      = 0;
+}
+
+static int32_t audio_frame_samples(const AVPacket *packet, AVStream *stream, int32_t *sampleRate)
+{
+	static const int32_t adtsSampleRates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+	const uint8_t *d = packet->data;
+
+	if (d && packet->size >= 7 && 0xFF == d[0] && 0xF0 == (d[1] & 0xF6))
+	{
+		uint32_t sfi = (d[2] >> 2) & 0x0F;
+		if (sfi < sizeof(adtsSampleRates) / sizeof(adtsSampleRates[0]))
+		{
+			*sampleRate = adtsSampleRates[sfi];
+			return ((d[6] & 0x03) + 1) * 1024;
+		}
+		return 0;
+	}
+
+	if (get_codecpar(stream)->codec_id == AV_CODEC_ID_DTS)
+	{
+		/* Core frame: NBLKS (7 bits) after the sync word, 32 samples per
+		 * block, at the core rate SFREQ. The rate of the stream is the one
+		 * of the decoder output: 96 kHz for DTS 96/24 and DTS-HD over a
+		 * 48 kHz core, whose frames still have the samples of the core. */
+		static const int32_t dtsCoreSampleRates[16] = {0, 8000, 16000, 32000, 0, 0, 11025, 22050,
+		                                               44100, 0, 0, 12000, 24000, 48000, 96000, 192000};
+		int32_t blocks = -1;
+		uint32_t sfreq = 0;
+
+		if (d && packet->size >= 10 && d[0] == 0x7F && d[1] == 0xFE && d[2] == 0x80 && d[3] == 0x01)
+		{
+			blocks = ((d[4] & 1) << 6) | (d[5] >> 2);
+			sfreq = (d[8] >> 2) & 0x0F;
+		}
+		else if (d && packet->size >= 10 && d[0] == 0xFE && d[1] == 0x7F && d[2] == 0x01 && d[3] == 0x80)
+		{
+			blocks = ((d[5] & 1) << 6) | (d[4] >> 2);
+			sfreq = (d[9] >> 2) & 0x0F;
+		}
+
+		if (blocks >= 0)
+		{
+			*sampleRate = dtsCoreSampleRates[sfreq];
+			return *sampleRate > 0 ? (blocks + 1) * 32 : 0;
+		}
+
+		*sampleRate = get_codecpar(stream)->sample_rate;
+		return *sampleRate > 0 && get_codecpar(stream)->frame_size > 0 ? get_codecpar(stream)->frame_size : 0;
+	}
+
+	*sampleRate = get_codecpar(stream)->sample_rate;
+	if (*sampleRate <= 0)
+		return 0;
+
+	if (get_codecpar(stream)->frame_size > 0)
+		return get_codecpar(stream)->frame_size;
+
+	if (packet->duration > 0)
+	{
+		int32_t samples = (int32_t)av_rescale_q(packet->duration, stream->time_base, (AVRational){1, *sampleRate});
+		int32_t profile = get_codecpar(stream)->profile;
+
+		/* a coarse container clock (1 ms in mkv) gives 2016 instead of 2048
+		 * samples: AAC frames are 1024 samples, 2048 with SBR */
+		if (profile != AV_PROFILE_AAC_LD && profile != AV_PROFILE_AAC_ELD && samples >= 512)
+		{
+			int32_t snapped = ((samples + 512) / 1024) * 1024;
+			if (FFABS(snapped - samples) * 20 <= snapped)
+				return snapped;
+		}
+		return samples;
+	}
+
+	return 0;
+}
+
+static int64_t audio_pts_dejitter(AudioPtsDejitter_t *s, const AVPacket *packet, AVStream *stream, int32_t trackId, uint32_t avIdx, int64_t pts)
+{
+	int32_t sampleRate = 0;
+	int32_t frameSamples = 0;
+
+	if (pts == INVALID_PTS_VALUE ||
+		(frameSamples = audio_frame_samples(packet, stream, &sampleRate)) <= 0)
+	{
+		audio_pts_dejitter_reset(s);
+		return pts;
+	}
+
+	if (s->anchorPts != INVALID_PTS_VALUE && s->sampleRate == sampleRate &&
+		s->trackId == trackId && s->avIdx == avIdx)
+	{
+		int64_t expected = (s->anchorPts + av_rescale(s->samples, 90000, sampleRate)) & 0x1FFFFFFFFLL;
+		/* difference with 33-bit PTS wrap-around handling */
+		int64_t diff = ((pts - expected + 0x100000000LL) & 0x1FFFFFFFFLL) - 0x100000000LL;
+
+		if (FFABS(diff) <= (int64_t)AUDIO_PTS_DEJITTER_MS * 90)
+		{
+			s->samples += frameSamples;
+			return expected;
+		}
+
+		ffmpeg_printf(10, "audio PTS resync, diff %" PRId64 " ms\n", diff / 90);
+	}
+
+	s->anchorPts  = pts;
+	s->samples    = frameSamples;
+	s->sampleRate = sampleRate;
+	s->trackId    = trackId;
+	s->avIdx      = avIdx;
+	return pts;
+}
+
 static void FFMPEGThread(Context_t *context)
 {
 	char threadname[17];
@@ -1559,6 +1696,8 @@ static void FFMPEGThread(Context_t *context)
 
 	g_context = context;
 
+	AudioPtsDejitter_t audioPtsDejitter;
+	audio_pts_dejitter_reset(&audioPtsDejitter);
 	SwrContext *swr = NULL;
 	/* input format the resampler was set up for */
 	int32_t swr_in_channels = 0;
@@ -1736,6 +1875,7 @@ static void FFMPEGThread(Context_t *context)
 			do_seek_target_bytes = 0;
 
 			restart_audio_resampling = 1;
+			audio_pts_dejitter_reset(&audioPtsDejitter);
 			currentVideoPts = -1;
 			currentAudioPts = -1;
 			latestPts = 0;
@@ -2038,6 +2178,14 @@ static void FFMPEGThread(Context_t *context)
 					wrapped_packet_unref(&packet);
 					releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 					continue;
+				}
+
+				if (audioTrack->inject_raw_pcm != 1 && audioTrack->inject_as_pcm != 1 &&
+					(get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC ||
+					 get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_AAC_LATM ||
+					 get_codecpar(audioTrack->stream)->codec_id == AV_CODEC_ID_DTS))
+				{
+					pts = audio_pts_dejitter(&audioPtsDejitter, &packet, audioTrack->stream, audioTrack->Id, cAVIdx, pts);
 				}
 
 				pcmPrivateData_t pcmExtradata;

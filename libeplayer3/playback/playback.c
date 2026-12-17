@@ -1062,6 +1062,7 @@ PlaybackHandler_t PlaybackHandler =
 	0,          //isLoopMode
 	0,          //isTSLiveMode
 	4000,       //httpTimeout
+	20000,      //openTimeout
 	0,          //openStartTimeUs
 	0,          //lastOpenErrorCode
 	"",         //lastOpenErrorMessage

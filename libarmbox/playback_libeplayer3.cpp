@@ -983,6 +983,14 @@ bool cPlayback::GetLastOpenError(int &code, std::string &message)
 	return false;
 }
 
+/* Limit for each of the open and the probe of a stream as a whole, in ms;
+ * 0 = no limit. A single HTTP request has a limit of its own (httpTimeout),
+ * a stop or a zap aborts at once (RequestAbort). Default 20000. */
+void cPlayback::SetOpenTimeout(unsigned int ms)
+{
+	PlaybackHandler.openTimeout = ms;
+}
+
 AVFormatContext *cPlayback::GetAVFormatContext()
 {
 	if (player && player->container && player->container->selectedContainer)

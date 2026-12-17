@@ -2832,9 +2832,6 @@ static void ffmpeg_av_log_cb(void *avcl, int level, const char *fmt, va_list vl)
 		hal_info("[ffmpeg] %.*s\n", (int)len, line);
 }
 
-/* overall open/probe deadline = httpTimeout * OPEN_DEADLINE_FACTOR */
-#define OPEN_DEADLINE_FACTOR 4
-
 static int32_t terminating = 0;
 /* Log the abort trigger once per episode: FFmpeg polls this callback in tight
  * loops, and a stale flag left over from an earlier stop would otherwise be
@@ -2865,19 +2862,21 @@ static int32_t interrupt_cb(void *ctx)
 		else if (now - readStallStartMs > stallLimit)
 			return 1;
 	}
-	if (p->openStartTimeUs > 0 && p->httpTimeout > 0)
+	/* The open and the probe each have openTimeout as a whole. It is not
+	 * httpTimeout: that one bounds a single HTTP request (avio timeout)
+	 * and catches a server that does not answer, while an HLS open makes
+	 * several requests (master and variant playlist, first segments) and
+	 * takes longer than one of them from a slow server that does answer. */
+	if (p->openStartTimeUs > 0 && p->openTimeout > 0)
 	{
-		/* Stalled connections are already cut by the per-request http "timeout"
-		 * option (httpTimeout). This is the overall cap for the whole open/probe:
-		 * multi-variant HLS reads the first segment of every variant (up to 2160p)
-		 * while opening, which can legitimately take longer than one request. */
-		int64_t limit_ms = (int64_t)p->httpTimeout * OPEN_DEADLINE_FACTOR;
+		/* Multi-variant HLS also reads the first segment of every variant
+		 * (up to 2160p) while opening. */
 		int64_t elapsed_us = av_gettime() - p->openStartTimeUs;
-		if (elapsed_us > limit_ms * 1000)
+		if (elapsed_us > (int64_t)p->openTimeout * 1000)
 		{
 			/* ffmpeg_err() is compiled out via FFMPEG_SILENT — keep this visible. */
-			ffmpeg_printf(2, "interrupt_cb: open/probe timeout after %" PRId64 " ms (limit %" PRId64 " ms)\n",
-			              elapsed_us / 1000, limit_ms);
+			ffmpeg_printf(2, "interrupt_cb: open/probe timeout after %" PRId64 " ms (limit %u ms)\n",
+			              elapsed_us / 1000, p->openTimeout);
 			return 1;
 		}
 	}

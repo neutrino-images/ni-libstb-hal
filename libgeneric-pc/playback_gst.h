@@ -93,6 +93,7 @@ class cPlayback
 		void SetTitle(int title);
 		uint64_t GetReadCount(void);
 		bool GetLastOpenError(int &code, std::string &message) { code = 0; message.clear(); return false; }
+		void SetOpenTimeout(unsigned int) {}
 		void GetChapters(std::vector<int> &positions, std::vector<std::string> &titles);
 		void GetMetadata(std::vector<std::string> &keys, std::vector<std::string> &values);
 		AVFormatContext *GetAVFormatContext();

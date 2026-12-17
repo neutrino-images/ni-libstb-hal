@@ -71,7 +71,8 @@ typedef struct PlaybackHandler_s
 	uint8_t noprobe; /* hack: only minimal probing in av_find_stream_info */
 	uint8_t isLoopMode;
 	uint8_t isTSLiveMode;
-	uint32_t httpTimeout; // in ms
+	uint32_t httpTimeout; // in ms, for each single HTTP request (avio timeout)
+	uint32_t openTimeout; // in ms, for each of open and probe as a whole, 0 = no limit
 	int64_t openStartTimeUs; // av_gettime() at start of blocking open/probe, 0 = inactive
 	int32_t lastOpenErrorCode;
 	char lastOpenErrorMessage[PLAYBACK_LAST_ERROR_MSG_SIZE];

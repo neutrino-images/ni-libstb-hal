@@ -56,7 +56,8 @@
 /* Makros/Constants              */
 /* ***************************** */
 
-#define IOVEC_SIZE                                      128
+/* TV streams have more than 63 slices per frame, two entries each */
+#define IOVEC_SIZE                              1024
 
 /* ***************************** */
 /* Types                         */
@@ -262,22 +263,28 @@ static int writeData(WriterAVCallData_t *call)
 		uint32_t pos = 0;
 		do
 		{
-			if (ic >= IOVEC_SIZE)
+			/* two entries per NAL; the whole access unit or nothing */
+			if (ic + 2 > IOVEC_SIZE)
 			{
 				h264_err(">> Drop data due to ic overflow\n");
-				exit(-1);
-				break;
+				return -1;
 			}
 
 			uint32_t pack_len = 0;
 			uint32_t i = 0;
+			if (call->len - pos < NalLengthBytes)
+			{
+				h264_err("packet too short for a NAL length [%u]\n", call->len);
+				break;
+			}
 			for (i = 0; i < NalLengthBytes; i++, pos++)
 			{
 				pack_len <<= 8;
 				pack_len += call->data[pos];
 			}
 
-			if ((pos + pack_len) > call->len)
+			/* pos + pack_len could wrap in 32 bit */
+			if (pack_len > call->len - pos)
 			{
 				pack_len = call->len - pos;
 			}

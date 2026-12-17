@@ -255,6 +255,11 @@ static void releaseMutex(const char *filename __attribute__((unused)), const cha
 
 typedef int32_t (* Write_FN)(Context_t *context, void *);
 
+/* the stamp the play thread took before it read the packet it writes;
+ * only the play thread uses it, the unbuffered output only */
+static void *g_readStamp = NULL;
+static int32_t g_checkStamp = 0;
+
 static int32_t Write(Write_FN WriteFun, Context_t *context, void *privateData, int64_t pts __attribute__((unused)))
 {
 	/* Because Write is blocking we will release mutex which protect
@@ -262,6 +267,16 @@ static int32_t Write(Write_FN WriteFun, Context_t *context, void *privateData, i
 	 */
 	int32_t ret = 0;
 	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+	/* a jump since the packet was read: its clear is done or follows, a
+	 * packet of the old position must not go out after it (it was read
+	 * before the jump and was still being decoded or filtered) */
+	if (g_checkStamp && context->playback && (!context->output->subtitle || WriteFun != context->output->subtitle->Write) &&
+		__atomic_load_n(&context->playback->stamp, __ATOMIC_SEQ_CST) != g_readStamp)
+	{
+		ffmpeg_printf(20, "packet of the position before a seek dropped\n");
+		getMutex(__FILE__, __FUNCTION__, __LINE__);
+		return 0;
+	}
 	ret = WriteFun(context, privateData);
 	getMutex(__FILE__, __FUNCTION__, __LINE__);
 	return ret;
@@ -1687,6 +1702,8 @@ static void FFMPEGThread(Context_t *context)
 		if (!isWaitingForFinish)
 		{
 			void *readStamp = context->playback->stamp;
+			g_checkStamp = bufferSize == 0;
+			g_readStamp = readStamp;
 			releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 			ffmpegStatus = av_read_frame(avContextTab[cAVIdx], &packet);
 			getMutex(__FILE__, __FUNCTION__, __LINE__);

@@ -1118,6 +1118,10 @@ bool cVideo::GetScreenImage(unsigned char *&data, int &xres, int &yres, bool get
 		xres = osd_w;
 		yres = osd_h;
 	}
+	/* Neither the OSD nor a video frame: nothing would be written into the
+	   buffer, and it would go back as the allocator left it. */
+	if (!get_video && !get_osd)
+		return false;
 	if (get_osd)
 		osd = glfb_priv->getOSDBuffer();
 	unsigned int need = av_image_get_buffer_size(AV_PIX_FMT_RGB32, xres, yres, 1);

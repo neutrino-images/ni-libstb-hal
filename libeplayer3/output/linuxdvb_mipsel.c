@@ -93,6 +93,7 @@ static int64_t sinkEnd = -1; /* 90 kHz: the end of what was written */
 static int64_t swClockFirst = -1, swClockLast = -1; /* 90 kHz */
 static int64_t swClockPlayed = 0;                    /* us, before swClockSince */
 static int64_t swClockSince = -1;                    /* us, -1: paused or not started */
+static int64_t swClockHeld = -1; /* 90 kHz: where a jump left; until audio comes after it */
 
 static int64_t swClockNow(void)
 {
@@ -104,6 +105,7 @@ static int64_t swClockNow(void)
 /* restart: a new play or a jump; run: playing (1) or paused (0) */
 static void swClockReset(int run)
 {
+	swClockHeld = -1;
 	swClockFirst = swClockLast = -1;
 	swClockPlayed = 0;
 	swClockSince = run ? swClockNow() : -1;
@@ -124,8 +126,11 @@ static void swClockWritten(int64_t pts)
 {
 	if (pts < 0 || pts == INVALID_PTS_VALUE)
 		return;
-	if (swClockFirst < 0)
+	/* the smallest: a packet read before a jump may still come first
+	 * after it (hd51, mp3: 78.9 s, then the target's 71.9 s) */
+	if (swClockFirst < 0 || pts < swClockFirst)
 		swClockFirst = pts;
+	swClockHeld = -1;
 	if (pts > swClockLast)
 		swClockLast = pts;
 }
@@ -138,7 +143,7 @@ static unsigned long long int swClockPts(void)
 		return (unsigned long long int)(pts > 0 ? pts : 0);
 	}
 	if (swClockFirst < 0)
-		return 0;
+		return swClockHeld > 0 ? (unsigned long long int)swClockHeld : 0;
 	int64_t us = swClockPlayed + (swClockSince >= 0 ? swClockNow() - swClockSince : 0);
 	int64_t pts = swClockFirst + us * 9 / 100;
 	return (unsigned long long int)(pts < swClockLast ? pts : swClockLast);
@@ -754,7 +759,11 @@ int LinuxDvbClear(Context_t *context __attribute__((unused)), char *type)
 
 	if (audio) /* a jump: the next audio written sets the clock */
 	{
+		/* a relative jump asks for the position after this clear,
+		 * before anything new is written: the one it left */
+		int64_t held = (int64_t)swClockPts();
 		swClockReset(swClockSince >= 0);
+		swClockHeld = held;
 		if (sink && sinkRate)
 			sink->clear();
 		sinkEnd = -1;
@@ -811,6 +820,16 @@ int LinuxDvbPts(Context_t *context __attribute__((unused)), unsigned long long i
 		if (audiofd > -1 && !ioctl(audiofd, AUDIO_GET_PTS, (void *)&sCURRENT_PTS))
 		{
 			ret = cERR_LINUXDVB_NO_ERROR;
+			/* more than 2 s off the clock of what was written: the
+			 * decoder's answer is from before (Broadcom hd51: counted on
+			 * from the file before, or stale for a moment after a jump;
+			 * the position was off and the end of file came at once) */
+			if (sCURRENT_PTS && (swClockFirst >= 0 || swClockHeld > 0))
+			{
+				int64_t d = (int64_t)sCURRENT_PTS - (int64_t)swClockPts();
+				if (d > 2 * 90000 || d < -2 * 90000)
+					sCURRENT_PTS = 0;
+			}
 		}
 		else
 		{

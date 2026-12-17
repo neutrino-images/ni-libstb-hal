@@ -1578,8 +1578,12 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 	{
 		// cleared, so a page the copy below cannot read is transparent
 		osd_data = (unsigned char *)calloc(osd_w * osd_h, 4);
-		if (osd_data)
-			get_osd_buf(osd_data, osd_w, osd_h);
+		if (osd_data == NULL)
+		{
+			free(out_data);
+			return false;
+		}
+		get_osd_buf(osd_data, osd_w, osd_h);
 	}
 
 	if (get_osd && (osd_w != xres || osd_h != yres))

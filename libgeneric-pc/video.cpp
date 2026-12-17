@@ -1020,7 +1020,6 @@ out:
 static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int dw, int dh, AVPixelFormat sfmt)
 {
 	bool ret = false;
-	int len = 0;
 	struct SwsContext *scale = NULL;
 
 	/* validate parameters to prevent assertion failure in FFmpeg */
@@ -1045,17 +1044,12 @@ static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int 
 	AVFrame *dframe = av_frame_alloc();
 	if (sframe && dframe)
 	{
-		len = av_image_fill_arrays(sframe->data, sframe->linesize, &(src)[0], sfmt, sw, sh, 1);
-		if (len > -1)
-			ret = true;
-
-		if (ret && (len = av_image_fill_arrays(dframe->data, dframe->linesize, &(dst)[0], AV_PIX_FMT_RGB32, dw, dh, 1) < 0))
-			ret = false;
-
-		if (ret && (len = sws_scale(scale, sframe->data, sframe->linesize, 0, sh, dframe->data, dframe->linesize) < 0))
-			ret = false;
-		else
-			ret = true;
+		/* Every step has to succeed, as a failed one leaves dst as it was
+		   handed in. sws_scale() reports a failure as 0 rows up to FFmpeg
+		   4.4 and as a negative code since. */
+		ret = av_image_fill_arrays(sframe->data, sframe->linesize, &(src)[0], sfmt, sw, sh, 1) >= 0
+			&& av_image_fill_arrays(dframe->data, dframe->linesize, &(dst)[0], AV_PIX_FMT_RGB32, dw, dh, 1) >= 0
+			&& sws_scale(scale, sframe->data, sframe->linesize, 0, sh, dframe->data, dframe->linesize) > 0;
 	}
 	else
 	{
@@ -1078,7 +1072,7 @@ static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int 
 		sws_freeContext(scale);
 		scale = NULL;
 	}
-	hal_info_c("%s: %s scale %ix%i to %ix%i ,len %i\n", ret ? " " : "ERROR", __func__, sw, sh, dw, dh, len);
+	hal_info_c("%s: %s scale %ix%i to %ix%i\n", ret ? " " : "ERROR", __func__, sw, sh, dw, dh);
 
 	return ret;
 }

@@ -510,6 +510,11 @@ bool cPlayback::SetSpeed(int speed)
 			SetPosition(init_jump, true);
 			init_jump = -1;
 		}
+		/* A start position comes before the first SetSpeed(); without
+		 * one (neutrino: start position -1) the first jump of the user
+		 * would be taken for it and never done. From now on a position
+		 * is a jump. */
+		first = false;
 
 		if (result != 0)
 		{

@@ -127,8 +127,19 @@ static int32_t hlsByType = 0;
 /* They are fed that way: the input has shown a discontinuity. Until then
  * every packet goes the way it went without any of this. */
 static int32_t hlsActive = 0;
-/* what the timeline had more than the timestamp of the first packet of a
- * context, whole turns of the timestamp wrap */
+/* The timeline counts the time of transport stream segments in turns of
+ * 2^33, as their timestamps wrap. hlsInputTime() of an input with a start
+ * time begins at about 0, and the first packets often lie a little before
+ * it: given to the timeline as it is, the start of a playback would fall
+ * where a turn ends, and the packets around it would be counted a turn
+ * apart. Half a turn more keeps that place 13 hours away from the start.
+ * The timeline counts that way only when every input has a start time;
+ * see hlsInputShift(). */
+#define HLS_INPUT_BIAS (1LL << 32)
+/* what the timeline had more than hlsInputTime() of the first packet of
+ * a context: hlsInputShift() and whole turns of the timestamp wrap. Kept
+ * per context: the demuxer of each input adds turns of its own, counted
+ * from the first timestamps it read. */
 static int64_t hlsEpoch[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 static int32_t hlsEpochSet[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 /* strings a track gave up, kept until the next input is opened */
@@ -1659,6 +1670,43 @@ static int64_t hlsRescale(AVStream *stream, int64_t ts)
 	return ts;
 }
 
+/* A timestamp in 90 kHz ticks since the start time of its input, which is
+ * what calcPts() makes of it before the cut to 33 bits. Inputs that start
+ * at different times are brought into one coordinate system this way, the
+ * one of the output: the timeline places the packets of all inputs by
+ * this time, plus hlsInputShift(). A live input is not probed and has no
+ * start time; its timestamps stay as they are. */
+static int64_t hlsInputTime(uint32_t avContextIdx, AVStream *stream, int64_t ts)
+{
+	int64_t start_time = avContextTab[avContextIdx]->start_time;
+
+	ts = hlsRescale(stream, ts);
+	if (start_time != AV_NOPTS_VALUE)
+	{
+		ts -= 90000 * start_time / AV_TIME_BASE;
+	}
+	return ts;
+}
+
+/* What the timeline gets more than hlsInputTime() of a context:
+ * HLS_INPUT_BIAS when every open input has a start time. When one has
+ * none, the start time of the context, where it has one, so that every
+ * input gives the timeline its timestamps as they are. */
+static int64_t hlsInputShift(uint32_t avContextIdx)
+{
+	int64_t start_time = avContextTab[avContextIdx]->start_time;
+	uint32_t i;
+
+	for (i = 0; i < IPTV_AV_CONTEXT_MAX_NUM; i += 1)
+	{
+		if (avContextTab[i] && avContextTab[i]->start_time == AV_NOPTS_VALUE)
+		{
+			return start_time != AV_NOPTS_VALUE ? 90000 * start_time / AV_TIME_BASE : 0;
+		}
+	}
+	return HLS_INPUT_BIAS;
+}
+
 /* Where a timestamp of a packet the timeline module placed lies on the
  * output timeline. That is what calcPts() makes of it, the time since
  * the start of its input, plus what the timeline adds; for a packet that
@@ -1669,20 +1717,12 @@ static int64_t hlsRescale(AVStream *stream, int64_t ts)
  * ahead of one that has not. */
 static int hlsRoutedTime(const HlsRoute_t *route, uint32_t avContextIdx, AVStream *stream, int64_t pts, int64_t *time)
 {
-	int64_t start_time = avContextTab[avContextIdx]->start_time;
-
 	if (!stream || pts == (int64_t)AV_NOPTS_VALUE || !route->has_ref)
 	{
 		return 0;
 	}
 
-	pts = hlsRescale(stream, pts);
-	if (start_time != AV_NOPTS_VALUE)
-	{
-		pts -= 90000 * start_time / AV_TIME_BASE;
-	}
-
-	pts += route->delta;
+	pts = hlsInputTime(avContextIdx, stream, pts) + route->delta;
 	if (pts < 0)
 	{
 		return 0;
@@ -1716,24 +1756,17 @@ static int64_t calcRoutedPts(const HlsRoute_t *route, uint32_t avContextIdx, AVS
  * known. */
 static int64_t calcStrayPts(const HlsTimeline_t *timeline, uint32_t avContextIdx, AVStream *stream, int64_t pts)
 {
-	int64_t start_time = avContextTab[avContextIdx]->start_time;
-
 	if (!stream || pts == (int64_t)AV_NOPTS_VALUE || !hlsEpochSet[avContextIdx])
 	{
 		return INVALID_PTS_VALUE;
 	}
 
-	if (!hls_timeline_locate(timeline, hlsRescale(stream, pts), hlsTsTime(avContextIdx, stream) ? 33 : 0, &pts))
+	if (!hls_timeline_locate(timeline, hlsInputTime(avContextIdx, stream, pts) + hlsInputShift(avContextIdx), hlsTsTime(avContextIdx, stream) ? 33 : 0, &pts))
 	{
 		return INVALID_PTS_VALUE;
 	}
 
 	pts -= hlsEpoch[avContextIdx];
-	if (start_time != AV_NOPTS_VALUE)
-	{
-		pts -= 90000 * start_time / AV_TIME_BASE;
-	}
-
 	if (pts < 0)
 	{
 		pts = INVALID_PTS_VALUE;
@@ -2135,7 +2168,7 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 	ts = packet->dts != (int64_t)AV_NOPTS_VALUE ? packet->dts : packet->pts;
 	if (ts != (int64_t)AV_NOPTS_VALUE)
 	{
-		ts = hlsRescale(stream, ts);
+		ts = hlsInputTime(cAVIdx, stream, ts);
 		route->has_ref = 1;
 		route->ref = ts;
 	}
@@ -2156,7 +2189,8 @@ static void hlsRoutePacket(Context_t *context, HlsTimeline_t *timeline, uint32_t
 	}
 
 	/* sound can start with any packet, video with a key frame only */
-	verdict = hls_timeline_packet(timeline, route->kind, (int)cAVIdx, packet->stream_index, ts, duration, route->wrap_bits,
+	verdict = hls_timeline_packet(timeline, route->kind, (int)cAVIdx, packet->stream_index,
+		ts != HLS_TL_NO_TS ? ts + hlsInputShift(cAVIdx) : ts, duration, route->wrap_bits,
 		route->kind == HLS_TL_AUDIO || (packet->flags & AV_PKT_FLAG_KEY) != 0, &res);
 	if (hls_ad_debug_enabled())
 	{

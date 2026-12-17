@@ -3114,6 +3114,13 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 			readStallLimitMs[AVIdx] = limit < 60000 ? 60000 : limit > INT32_MAX ? INT32_MAX : (uint32_t)limit;
 		}
 		av_dict_set(&avio_opts, "reconnect", "1", 0);
+		/* Options of the HLS demuxer, the others leave them unused:
+		 * segments behind tracking redirects carry no file extension, others
+		 * are named .jpg or .php - the content decides, not the name; a
+		 * segment that fails to open is asked for again before it is skipped */
+		av_dict_set(&avio_opts, "allowed_segment_extensions", "ALL", 0);
+		av_dict_set(&avio_opts, "extension_picky", "0", 0);
+		av_dict_set(&avio_opts, "seg_max_retry", "3", 0);
 		if (context->playback->isTSLiveMode) // special mode for live TS stream with skip packet
 		{
 			av_dict_set(&avio_opts, "seekable", "0", 0);

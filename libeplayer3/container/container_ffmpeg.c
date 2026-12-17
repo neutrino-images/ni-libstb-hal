@@ -790,16 +790,64 @@ static int32_t isHlsInput(const AVFormatContext *ctx)
 	return (strstr(ctx->iformat->name, "hls") != NULL) || (strstr(ctx->iformat->name, "applehttp") != NULL);
 }
 
-/* Whether one of the streams before the n-th already has this id. */
-static int32_t streamIdUsed(const AVFormatContext *ctx, uint32_t n, int id)
+/* The track IDs of the streams of each context, by stream index.
+ * AVStream.id belongs to the demuxer, which may find the stream of a packet
+ * by it (FFmpeg 8 FLV: the track number, 0 for every stream of a file
+ * without multitrack; overwritten, every later video tag made a new stream
+ * and playback ended after seconds), so it is read, never changed.
+ * Packets are routed to tracks by these IDs. hls.c sets the id to the
+ * playlist index, so audio and video of one muxed TS variant share it: an
+ * ID is made unique, the index given to a stream without an id included.
+ * A new ID lies above the 13 bits of a TS PID and within the 16 bits the
+ * track lists of the playback API carry. */
+static int *g_trackIds[IPTV_AV_CONTEXT_MAX_NUM];
+static uint32_t g_trackIdCount[IPTV_AV_CONTEXT_MAX_NUM];
+
+static void track_ids_reset(uint32_t cAVIdx)
+{
+	free(g_trackIds[cAVIdx]);
+	g_trackIds[cAVIdx] = NULL;
+	g_trackIdCount[cAVIdx] = 0;
+}
+
+static int32_t trackIdUsed(uint32_t cAVIdx, uint32_t n, int id)
 {
 	uint32_t j;
 	for (j = 0; j < n; j++)
 	{
-		if (ctx->streams[j]->id == id)
+		if (g_trackIds[cAVIdx][j] == id)
 			return 1;
 	}
 	return 0;
+}
+
+static int stream_track_id(uint32_t cAVIdx, const AVFormatContext *ctx, const AVStream *stream)
+{
+	uint32_t idx = (uint32_t)stream->index;
+	if (idx >= g_trackIdCount[cAVIdx])
+	{
+		/* streams added since (HLS, MPEG-TS): extend the table */
+		uint32_t n = g_trackIdCount[cAVIdx];
+		int *ids = realloc(g_trackIds[cAVIdx], ctx->nb_streams * sizeof(int));
+		if (!ids)
+			return stream->id ? stream->id : stream->index;
+		g_trackIds[cAVIdx] = ids;
+		for (; n < ctx->nb_streams; n++)
+		{
+			int id = ctx->streams[n]->id ? ctx->streams[n]->id : (int)n;
+			if (trackIdUsed(cAVIdx, n, id))
+			{
+				int newId = 0x2000 + (int)n;
+				while (trackIdUsed(cAVIdx, n, newId))
+					newId++;
+				ffmpeg_printf(1, "stream %u: id %d already used, using 0x%x\n", n, id, newId);
+				id = newId;
+			}
+			ids[n] = id;
+		}
+		g_trackIdCount[cAVIdx] = ctx->nb_streams;
+	}
+	return g_trackIds[cAVIdx][idx];
 }
 
 /* Whether stream is video that Codec2Encoding names an encoding for and
@@ -1807,7 +1855,7 @@ static void FFMPEGThread(Context_t *context)
 
 			context->playback->readCount += packet.size;
 
-			int32_t pid = avContextTab[cAVIdx]->streams[packet.stream_index]->id;
+			int32_t pid = stream_track_id(cAVIdx, avContextTab[cAVIdx], avContextTab[cAVIdx]->streams[packet.stream_index]);
 
 			multiContextLastPts[cAVIdx] = calcPts(cAVIdx, avContextTab[cAVIdx]->streams[packet.stream_index], packet.pts);
 			ffmpeg_printf(200, "Ctx %d PTS: %"PRId64" PTS[1] %"PRId64"\n", cAVIdx, multiContextLastPts[cAVIdx], multiContextLastPts[1]);
@@ -2919,6 +2967,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 	AVDictionary **pavio_opts = NULL;
 	av_dict_copy(&avio_opts, g_avio_opts, 0);
 	readStallLimitMs[AVIdx] = 0;
+	track_ids_reset(AVIdx);
 
 	if (context->playback && !context->playback->decryptionKeys[0])
 	{
@@ -4109,24 +4158,6 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 				ffmpeg_printf(1, "%d. encoding = %s - version %d\n", n, encoding, version);
 			}
 
-			if (!stream->id)
-			{
-				stream->id = n;
-			}
-			/* Packets are routed to tracks by stream id. hls.c sets the id to the
-			 * playlist index, so audio and video of one muxed TS variant share it
-			 * and audio packets would be fed to the video track. Make it unique,
-			 * the number given to a stream without an id included. A new id lies
-			 * above the 13 bits of a TS PID and within the 16 bits the track
-			 * lists of the playback API carry. */
-			if (streamIdUsed(avContext, n, stream->id))
-			{
-				int id = 0x2000 + (int)n;
-				while (streamIdUsed(avContext, n, id))
-					id++;
-				ffmpeg_printf(1, "stream %u: id %d already used, using 0x%x\n", n, stream->id, id);
-				stream->id = id;
-			}
 
 			/* some values in track are unset and therefor copyTrack segfaults.
 			 * so set it by default to NULL!
@@ -4209,7 +4240,7 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 						track.Name      = "und";
 						track.Encoding  = encoding;
 						track.stream    = stream;
-						track.Id        = ((AVStream *)(track.stream))->id;
+						track.Id        = stream_track_id(cAVIdx, avContext, stream);
 
 						track.duration = (int64_t)av_rescale(stream->duration, (int64_t)stream->time_base.num * 1000, stream->time_base.den);
 						if (stream->duration == AV_NOPTS_VALUE || strncmp(avContext->iformat->name, "dash", 4) == 0)
@@ -4265,7 +4296,7 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 
 						track.Encoding       = encoding;
 						track.stream         = stream;
-						track.Id             = ((AVStream *)(track.stream))->id;
+						track.Id             = stream_track_id(cAVIdx, avContext, stream);
 						track.aacbuf         = 0;
 						track.have_aacheader = -1;
 
@@ -4614,7 +4645,7 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 
 						track.Encoding       = encoding;
 						track.stream         = stream;
-						track.Id             = ((AVStream *)(track.stream))->id;
+						track.Id             = stream_track_id(cAVIdx, avContext, stream);
 						track.duration       = (int64_t)av_rescale(stream->duration, (int64_t)stream->time_base.num * 1000, stream->time_base.den);
 
 						if (stream->duration == AV_NOPTS_VALUE)
@@ -4826,6 +4857,7 @@ static void container_ffmpeg_release(void)
 	uint32_t i = 0;
 	for (i = 0; i < IPTV_AV_CONTEXT_MAX_NUM; i += 1)
 	{
+		track_ids_reset(i);
 		if (avContextTab[i] != NULL)
 		{
 #ifdef USE_CUSTOM_IO

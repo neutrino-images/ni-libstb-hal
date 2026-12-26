@@ -258,8 +258,8 @@ static bool transmitData(eDVBCISlot *slot, unsigned char *d, int len)
 #if y_debug
 	for (int i = 0; i < len; i++)
 		printf("%02x ", d[i]);
-	printf("\n");
 #endif
+	printf("\n");
 	slot->sendqueue.push(queueData(d, len));
 #endif
 	return true;

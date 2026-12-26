@@ -18,6 +18,32 @@ static const char *FILENAME = "[descrambler]";
 static int desc_fd = -1;
 static int desc_user_count = 0;
 
+/* The drivers of the HiSilicon boxes with a CI slot (hd61, Zgemma H9 combo)
+   have no /dev/ciplus_ca0 but one CI+ device per slot, /dev/ciplus0 and
+   /dev/ciplus1. It takes a single request, number 0, with the key and the IV
+   in one block, and finds the pids by itself. Taken from the way Zgemma's
+   ciplushelper talks to it; the ca devices refuse the CI+ keys there. */
+#define CIPLUS_SLOTS 2
+static int slot_fd[CIPLUS_SLOTS] = { -1, -1 };
+
+#define CIPLUS_SET_KEY 0
+
+enum ciplus_cipher
+{
+	CIPLUS_CIPHER_DES = 1,
+	CIPLUS_CIPHER_AES = 2,
+};
+
+struct ciplus_key
+{
+	uint32_t program;       /* program number of the service */
+	uint32_t clear;         /* 0 = set the key, 1 = stop descrambling */
+	uint32_t parity;        /* 0 = even, 1 = odd */
+	uint32_t cipher;        /* ciplus_cipher */
+	uint8_t key[16];
+	uint8_t iv[16];
+};
+
 #ifndef CA_SET_PID
 typedef struct ca_pid
 {
@@ -187,20 +213,99 @@ bool descrambler_open(void)
 int descrambler_init(void)
 {
 	desc_user_count++;
-	descrambler_open();
+	if (access(descrambler_filename, F_OK) == 0)
+		descrambler_open();
 	printf("%s -> %s %d\n", FILENAME, __FUNCTION__, desc_user_count);
 	return 0;
 }
 
 void descrambler_close(void)
 {
-	close(desc_fd);
+	if (desc_fd >= 0)
+		close(desc_fd);
 	desc_fd = -1;
+
+	for (int i = 0; i < CIPLUS_SLOTS; i++)
+	{
+		if (slot_fd[i] < 0)
+			continue;
+		descrambler_slot_clear_key(i, 0);
+		close(slot_fd[i]);
+		slot_fd[i] = -1;
+	}
 }
 
 void descrambler_deinit(void)
 {
 	desc_user_count--;
-	if (desc_user_count <= 0 && desc_fd >= 0)
+	if (desc_user_count <= 0)
 		descrambler_close();
+}
+
+/* true if the keys of this slot go to a CI+ device of its own */
+bool descrambler_slot_open(int slot)
+{
+	char name[32];
+
+	if (slot < 0 || slot >= CIPLUS_SLOTS)
+		return false;
+	if (slot_fd[slot] >= 0)
+		return true;
+	/* hd51 and its relatives have both, there the common one is right */
+	if (access(descrambler_filename, F_OK) == 0)
+		return false;
+
+	snprintf(name, sizeof(name), "/dev/ciplus%d", slot);
+	slot_fd[slot] = open(name, O_RDWR | O_CLOEXEC);
+	if (slot_fd[slot] < 0)
+	{
+		if (errno != ENOENT)
+			printf("%s cannot open %s: %s\n", FILENAME, name, strerror(errno));
+		return false;
+	}
+	printf("%s slot %d uses %s\n", FILENAME, slot, name);
+	return true;
+}
+
+static int descrambler_slot_send(int slot, struct ciplus_key *k)
+{
+	int ret = ioctl(slot_fd[slot], CIPLUS_SET_KEY, k);
+
+	/* the key itself stays out of the log */
+	printf("%s slot %d program=0x%04x %s parity=%d: ", FILENAME, slot, k->program, k->clear ? "clear" : "key", k->parity);
+	if (ret < 0)
+		printf("errno=%d %s\n", errno, strerror(errno));
+	else
+		printf("ok (%d)\n", ret);
+	return ret < 0 ? -1 : 0;
+}
+
+/* Byte 0 to 15 are AES Key, Byte 16 to 31 are IV */
+int descrambler_slot_set_key(int slot, int program, int parity, const unsigned char *data)
+{
+	struct ciplus_key k;
+
+	if (!descrambler_slot_open(slot))
+		return -1;
+
+	memset(&k, 0, sizeof(k));
+	k.program = program;
+	k.parity = parity;
+	k.cipher = CIPLUS_CIPHER_AES;
+	memcpy(k.key, data, sizeof(k.key));
+	memcpy(k.iv, data + 16, sizeof(k.iv));
+	return descrambler_slot_send(slot, &k);
+}
+
+int descrambler_slot_clear_key(int slot, int program)
+{
+	struct ciplus_key k;
+
+	if (!descrambler_slot_open(slot))
+		return -1;
+
+	memset(&k, 0, sizeof(k));
+	k.program = program;
+	k.clear = 1;
+	return descrambler_slot_send(slot, &k);
 }

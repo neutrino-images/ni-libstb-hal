@@ -1073,6 +1073,9 @@ static int data_get_handle_new(struct cc_ctrl_data *cc_data, unsigned int id)
 		case 26:                //programm number
 		case 25:                //uri_message
 			generate_uri_confirm(cc_data, cc_data->sak);
+			/* the URI decides if a CI+ device per slot gets a key at all */
+			if (id == 25 && cc_data->slot->scrambled && descrambler_slot_open((int)cc_data->slot->slot))
+				cc_data->slot->ccmgrSession->resendKey(cc_data->slot);
 			break;
 		case 28:                //key register
 			check_new_key(cc_data);
@@ -1540,6 +1543,17 @@ void eDVBCIContentControlManagerSession::resendKey(eDVBCISlot *tslot)
 	if (!tslot->SidBlackListed && (tslot->recordUse[0] || tslot->liveUse[0]))
 	{
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+		if (descrambler_slot_open((int)tslot->slot))
+		{
+			struct cc_ctrl_data *cc_data = (struct cc_ctrl_data *)(tslot->private_data);
+			slot->newPids = false;
+			/* EMI 0 in the URI: the module sends the service in the clear */
+			if (cc_data && element_valid(cc_data, 25) && !((element_get_ptr(cc_data, 25)[1] >> 4) & 3))
+				descrambler_slot_clear_key((int)tslot->slot, tslot->SID[0]);
+			else
+				descrambler_slot_set_key((int)tslot->slot, tslot->SID[0], tslot->lastParity, tslot->lastKey);
+			return;
+		}
 		if (slot->newPids)
 		{
 			if (slot->pids.size())

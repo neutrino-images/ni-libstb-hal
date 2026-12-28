@@ -1742,7 +1742,7 @@ bool cCA::CheckCerts(void)
 {
 	if (!CertChecked)
 	{
-		if (access(ROOT_CERT, F_OK) == 0 && access(ROOT_CERT, F_OK) == 0 && access(ROOT_CERT, F_OK) == 0)
+		if (access(ROOT_CERT, F_OK) == 0 && access(DEVICE_CERT, F_OK) == 0 && access(CUSTOMER_CERT, F_OK) == 0)
 			Cert_OK = true;
 		CertChecked = true;
 	}

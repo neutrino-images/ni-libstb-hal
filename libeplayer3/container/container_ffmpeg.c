@@ -6261,6 +6261,15 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 	ffmpeg_printf(10, "track %d\n", *arg);
 	getMutex(__FILE__, __FUNCTION__, __LINE__);
 
+	/* The end of playback closes the context with the mutex held, and the
+	 * tracks keep pointing to its streams until the playback is closed. */
+	if (avContextTab[0] == NULL)
+	{
+		releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+		ffmpeg_printf(1, "switch audio to track %d: playback has ended\n", *arg);
+		return cERR_CONTAINER_FFMPEG_ERR;
+	}
+
 	if (context->manager->audio)
 	{
 		Track_t *Tracks = NULL;
@@ -6299,14 +6308,11 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 	 * Decided before the mutex is released, as the end of playback closes the
 	 * context under it. */
 	int32_t noSeek = 0;
-	int32_t adaptive = avContextTab[0] && isAdaptiveInput(avContextTab[0]);
-	if (avContextTab[0])
-	{
-		if (adaptive)
-			noSeek = hlsActive || avContextTab[0]->duration <= 0 || (avContextTab[0]->ctx_flags & AVFMTCTX_UNSEEKABLE);
-		else
-			noSeek = !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL);
-	}
+	int32_t adaptive = isAdaptiveInput(avContextTab[0]);
+	if (adaptive)
+		noSeek = hlsActive || avContextTab[0]->duration <= 0 || (avContextTab[0]->ctx_flags & AVFMTCTX_UNSEEKABLE);
+	else
+		noSeek = !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL);
 	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 
 	if (noSeek)

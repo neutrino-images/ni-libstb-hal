@@ -195,8 +195,8 @@ static int Write(Context_t *context, void *data)
 	{
 		if (g_subWriter)
 		{
-			g_subWriter = NULL;
 			g_subWriter->close();
+			g_subWriter = NULL;
 		}
 		Flush();
 	}

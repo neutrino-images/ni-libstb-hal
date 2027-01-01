@@ -801,23 +801,30 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 	{
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 		std::list<eDVBCISlot *>::iterator it;
-		recordUse_found = false;
+		/* Another channel of this transponder may still need the module:
+		   live TV, a recording or a stream. A free channel passes through
+		   it unchanged, so the module keeps the input. */
+		bool serving = false;
 		for (it = slot_data.begin(); it != slot_data.end(); ++it)
 		{
-			if ((*it)->source == source)
+			bool recording = false;
+			bool in_use = false;
+			for (int j = 0; j < CI_MAX_MULTI; j++)
 			{
-				for (int j = 0; j < CI_MAX_MULTI; j++)
-				{
-					if ((*it)->recordUse[j])
-						recordUse_found = true;
-				}
-				if (!recordUse_found && (*it)->init)
-				{
-					setInputSource((eDVBCISlot *)(*it), false);
-				}
+				if ((*it)->recordUse[j])
+					recording = true;
+				if ((*it)->SID[j])
+					in_use = true;
 			}
+			if ((*it)->source == source && (recording || (in_use && (*it)->TP == TP)))
+				serving = true;
 			if (!(*it)->init)
 				last_source = (int)source;
+		}
+		for (it = slot_data.begin(); it != slot_data.end() && !serving; ++it)
+		{
+			if ((*it)->source == source && (*it)->init)
+				setInputSource((eDVBCISlot *)(*it), false);
 		}
 #endif
 		printf("No free ci-slot\n");

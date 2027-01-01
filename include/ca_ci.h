@@ -228,8 +228,7 @@ typedef struct
 	char name[512];
 
 	bool newPids;
-	bool newCapmt;
-	bool firstCapmt;	/* transponder or tuner changed, the module was told nothing since */
+	bool firstCapmt;	/* the next CA PMT starts a new list in the module */
 	bool routed;		/* the input of the tuner read this module when the slot was set to it */
 	bool multi;
 	bool recordUse[CI_MAX_MULTI];
@@ -237,10 +236,9 @@ typedef struct
 	u16 SID[CI_MAX_MULTI];
 	u64 TP;
 	int ci_use_count;
-	u32 pmtlen;
 	u8 source;
 	u8 camask;
-	unsigned char pmtdata[1024 * 4];
+	std::deque<std::vector<unsigned char> > capmts;	/* CA PMTs the module has not been sent yet, in order */
 
 	int counter;
 	CaIdVector cam_caids;
@@ -281,7 +279,7 @@ class cCA
 		/// delete ci info file
 		void del_ci_info(int slot);
 		/// extract audio / video pids from capmt
-		void extractPids(eDVBCISlot *slot);
+		void extractPids(eDVBCISlot *slot, const std::vector<unsigned char> &capmt);
 		/// ci module is detected
 		void ci_inserted(eDVBCISlot *slot);
 		/// ci module is removed
@@ -298,7 +296,7 @@ class cCA
 		SlotIt FindFreeSlot(u64 tpid, u8 source, u16 sid, ca_map_t camap, u8 scrambled);
 		/// get slot iterator by slot number
 		SlotIt GetSlot(unsigned int slot);
-		/// send buffered capmt to ci modul
+		/// send the queued capmts to the ci module
 		bool SendCaPMT(eDVBCISlot *slot);
 		/// send a dummy capmt to ci for deactivating
 		bool SendNullPMT(eDVBCISlot *slot);

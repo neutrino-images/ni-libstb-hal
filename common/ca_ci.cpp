@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <asm/types.h>
 #include <poll.h>
+#include <algorithm>
 #include <list>
 #include <string>
 #include <stdlib.h>
@@ -627,6 +628,7 @@ SlotIt cCA::FindFreeSlot(u64 TP, u8 source, u16 SID, ca_map_t camap, u8 scramble
 				{
 					SendNullPMT((eDVBCISlot *)(*it));
 					(*it)->SidBlackListed = true;
+					(*it)->capmts.clear();
 					for (int j = 0; j < CI_MAX_MULTI; j++)
 						(*it)->SID[j] = 0;
 					(*it)->TP = 0;
@@ -675,6 +677,70 @@ static int capmtListPos(const unsigned char *cabuf)
 	return 4 + (cabuf[3] & 0x7F);
 }
 
+/* ca_pmt_list_management: the only program, or one more */
+enum { CAPMT_ONLY = 0x03, CAPMT_ADD = 0x04 };
+
+/* the program_number of a CA PMT, behind ca_pmt_list_management */
+static u16 capmtProgram(const unsigned char *cabuf)
+{
+	int pos = capmtListPos(cabuf);
+	return (cabuf[pos + 1] << 8) | cabuf[pos + 2];
+}
+
+/* Take the CA PMT of a channel out of the queue. If it was to start the list
+   of the module, the next one does. */
+static bool dropCaPMT(eDVBCISlot *slot, u16 SID)
+{
+	for (u32 i = 0; i < slot->capmts.size(); i++)
+	{
+		if (capmtProgram(&slot->capmts[i][0]) != SID)
+			continue;
+		bool first = slot->capmts[i][capmtListPos(&slot->capmts[i][0])] == CAPMT_ONLY;
+		slot->capmts.erase(slot->capmts.begin() + i);
+		if (first && slot->capmts.empty())
+			slot->firstCapmt = true;
+		else if (first)
+			slot->capmts[0][capmtListPos(&slot->capmts[0][0])] = CAPMT_ONLY;
+		return true;
+	}
+	return false;
+}
+
+/* A channel that is over before the module of several channels was told of it
+   takes no place there. */
+static void takeBack(eDVBCISlot *slot, u16 SID)
+{
+	if (!slot->multi || !dropCaPMT(slot, SID))
+		return;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		if (slot->SID[j] != SID)
+			continue;
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+}
+
+/* A module that gets a list of its own forgets what it was told before, so
+   what has not been sent yet is not needed any more. A module that may serve
+   one channel only gets the last of those that wait: of several it could keep
+   the first and drop a recording it has served until now. */
+static void queueCaPMT(eDVBCISlot *slot, const unsigned char *cabuf, u32 calen, unsigned char list)
+{
+	u32 pos = capmtListPos(cabuf);
+	if (pos + 2 >= calen)
+		return;
+	if (slot->multi)
+		dropCaPMT(slot, capmtProgram(cabuf));
+	if (slot->firstCapmt && (!slot->multi || slot->capmts.empty()))
+		list = CAPMT_ONLY;
+	if (!slot->multi || list == CAPMT_ONLY)
+		slot->capmts.clear();
+	slot->capmts.push_back(std::vector<unsigned char>(cabuf, cabuf + calen));
+	slot->capmts.back()[pos] = list;
+}
+
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 static bool lostTuner(int number);
 static bool readsModule(int number, int slot);
@@ -684,7 +750,7 @@ static bool readsModule(int number, int slot);
 static void forgetServices(eDVBCISlot *slot)
 {
 	slot->routed = false;
-	slot->newCapmt = false;
+	slot->capmts.clear();
 	slot->firstCapmt = true;
 	slot->ci_use_count = 0;
 	for (int j = 0; j < CI_MAX_MULTI; j++)
@@ -695,12 +761,11 @@ static void forgetServices(eDVBCISlot *slot)
 	}
 }
 
-/* erstmal den capmt wie er von Neutrino kommt in den Slot puffern */
+/* put the CA PMT into the queue of a slot, its thread sends it */
 bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, u32 calen, const unsigned char * /*rawpmt*/, u32 /*rawlen*/, enum CA_SLOT_TYPE /*SlotType*/, unsigned char scrambled, ca_map_t cm, int mode, bool enabled)
 {
 	u16 SID = (u16)(tpid & 0xFFFF);
 	u64 TP = tpid >> 16;
-	u32 i = 0;
 	bool sid_found = false;
 	bool recordUse_found = false;
 	printf("%s -> %s\n", FILENAME, __func__);
@@ -728,6 +793,15 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 		{
 			if (StopLiveCI(TP, SID, source, calen))
 				printf("Live CI set free\n");
+		}
+		/* with a mask a recording, a stream or the PiP goes on with it */
+		if (!camask)
+		{
+			for (SlotIt it = slot_data.begin(); it != slot_data.end(); ++it)
+			{
+				if ((*it)->TP == TP && (*it)->source == source)
+					takeBack(*it, SID);
+			}
 		}
 	}
 
@@ -799,12 +873,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 		{
 			(*It)->SID[(*It)->ci_use_count] = SID;
 			(*It)->ci_use_count++;
-
-			(*It)->pmtlen = calen;
-			for (i = 0; i < calen; i++)
-				(*It)->pmtdata[i] = cabuf[i];
-			(*It)->pmtdata[capmtListPos(cabuf)] = 0x04; // CAPMT_ADD
-			(*It)->newCapmt = true;
+			queueCaPMT(*It, cabuf, calen, CAPMT_ADD);
 		}
 
 		else if ((*It)->TP != TP || !sid_found || (*It)->source != source)
@@ -831,22 +900,13 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 			(*It)->routed = false;
 #endif
 			(*It)->source = source;
-			(*It)->pmtlen = calen;
-			for (i = 0; i < calen; i++)
-				(*It)->pmtdata[i] = cabuf[i];
 			/* The caller counts the channels of all tuners and asks for
 			   an add as soon as something records. The module then keeps
 			   the service it had and leaves the new one scrambled: this
 			   one replaces it, unless that one may still be needed. */
-			if (!in_use || (*It)->firstCapmt)
-				(*It)->pmtdata[capmtListPos(cabuf)] = 0x03; // CAPMT_ONLY
-			(*It)->newCapmt = true;
+			queueCaPMT(*It, cabuf, calen, in_use ? cabuf[capmtListPos(cabuf)] : (unsigned char)CAPMT_ONLY);
 		}
 
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		if ((*It)->newCapmt)
-			extractPids((eDVBCISlot *)(*It));
-#endif
 		if ((*It)->scrambled && !(*It)->SidBlackListed)
 		{
 			for (int j = 0; j < CI_MAX_MULTI; j++)
@@ -865,7 +925,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 			}
 		}
 
-		if (!(*It)->newCapmt && (*It)->ccmgr_ready && (*It)->hasCCManager && (*It)->scrambled && !(*It)->SidBlackListed)
+		if ((*It)->capmts.empty() && (*It)->ccmgr_ready && (*It)->hasCCManager && (*It)->scrambled && !(*It)->SidBlackListed)
 			(*It)->ccmgrSession->resendKey((eDVBCISlot *)(*It));
 
 	}
@@ -924,16 +984,19 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 }
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-void cCA::extractPids(eDVBCISlot *slot)
+/* Those of an earlier CA PMT stay until the descrambler has them, unless the
+   module starts a list of its own with this one. */
+void cCA::extractPids(eDVBCISlot *slot, const std::vector<unsigned char> &capmt)
 {
 	u32 prg_info_len;
 	u32 es_info_len = 0;
 	u16 pid;
-	u8 *data = slot->pmtdata;
-	u32 len = slot->pmtlen;
+	const u8 *data = &capmt[0];
+	u32 len = capmt.size();
 	int pos = 3;
 
-	slot->pids.clear();
+	if (!slot->newPids || data[capmtListPos(data)] == CAPMT_ONLY)
+		slot->pids.clear();
 
 	if (!(data[pos] & 0x80))
 		pos += 5;
@@ -947,7 +1010,8 @@ void cCA::extractPids(eDVBCISlot *slot)
 	{
 		pid = (data[i + 1] << 8 | data[i + 2]) & 0x1FFF;
 		es_info_len = ((data[i + 3] << 8) | data[i + 4]) & 0xfff;
-		slot->pids.push_back(pid);
+		if (std::find(slot->pids.begin(), slot->pids.end(), pid) == slot->pids.end())
+			slot->pids.push_back(pid);
 	}
 
 	if (slot->pids.size())
@@ -1411,7 +1475,6 @@ cCA::cCA(int Slots)
 		slot->mmiOpened = false;
 
 		slot->newPids = false;
-		slot->newCapmt = false;
 		slot->multi = false;
 		for (int j = 0; j < CI_MAX_MULTI; j++)
 		{
@@ -1421,10 +1484,8 @@ cCA::cCA(int Slots)
 		}
 		slot->TP = 0;
 		slot->ci_use_count = 0;
-		slot->pmtlen = 0;
 		slot->source = TUNER_A;
 		slot->camask = 0;
-		memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
 
 		slot->DataLast = false;
 		slot->DataRCV = false;
@@ -1492,7 +1553,7 @@ void cCA::clearSlot(eDVBCISlot *slot)
 	slot->cam_caids.clear();
 
 	slot->newPids = false;
-	slot->newCapmt = false;
+	slot->capmts.clear();
 	slot->routed = false;
 	slot->multi = false;
 	for (int j = 0; j < CI_MAX_MULTI; j++)
@@ -1503,10 +1564,8 @@ void cCA::clearSlot(eDVBCISlot *slot)
 	}
 	slot->TP = 0;
 	slot->ci_use_count = 0;
-	slot->pmtlen = 0;
 	slot->source = TUNER_A;
 	slot->camask = 0;
-	memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
 
 	while (slot->sendqueue.size())
 	{
@@ -1777,15 +1836,14 @@ FROM_FIRST:
 			//SendCaPMT(slot);
 		}
 		slotMutex.lock();
-		bool pending = slot->hasCAManager && slot->hasAppManager && slot->newCapmt;
+		bool pending = slot->hasCAManager && slot->hasAppManager && !slot->capmts.empty();
 		slotMutex.unlock();
 		if (pending)
 		{
 			InputLock lock(askTuners());
-			if (slot->newCapmt)
+			if (!slot->capmts.empty())
 			{
 				SendCaPMT(slot);
-				slot->newCapmt = false;
 				slot->firstCapmt = false;
 				if (slot->ccmgr_ready && slot->hasCCManager && slot->scrambled && !slot->SidBlackListed)
 					slot->ccmgrSession->resendKey(slot);
@@ -1802,20 +1860,21 @@ bool cCA::SendCaPMT(eDVBCISlot *slot)
 	printf("%s -> %s\n", FILENAME, __func__);
 	if (slot->fd >= 0)
 		setRoute(slot);
-	if ((slot->fd >= 0) && (slot->camIsReady))
+	for (; !slot->capmts.empty(); slot->capmts.pop_front())
 	{
-		if (slot->hasCAManager)
-		{
-			printf("buffered capmt(%d): > \n", slot->pmtlen);
+		if (slot->fd < 0 || !slot->camIsReady || !slot->hasCAManager)
+			continue;
+		const std::vector<unsigned char> &capmt = slot->capmts.front();
+		printf("buffered capmt(%d): > \n", (int)capmt.size());
 #if y_debug
-			for (unsigned int i = 0; i < slot->pmtlen; i++)
-				printf("%02X ", slot->pmtdata[i]);
-			printf("\n");
+		for (unsigned int i = 0; i < capmt.size(); i++)
+			printf("%02X ", capmt[i]);
+		printf("\n");
 #endif
-			if (slot->pmtlen == 0)
-				return true;
-			slot->camgrSession->sendSPDU(0x90, 0, 0, slot->pmtdata, slot->pmtlen);
-		}
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+		extractPids(slot, capmt);
+#endif
+		slot->camgrSession->sendSPDU(0x90, 0, 0, &capmt[0], capmt.size());
 	}
 	return true;
 }

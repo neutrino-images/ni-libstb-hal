@@ -262,7 +262,7 @@ static bool transmitData(eDVBCISlot *slot, unsigned char *d, int len)
 		printf("%02x ", d[i]);
 #endif
 	printf("\n");
-	slot->sendqueue.push(queueData(d, len));
+	slot->sendqueue.push_back(queueData(d, len));
 #endif
 	return true;
 }
@@ -1488,8 +1488,8 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 
 		while ((*it)->sendqueue.size())
 		{
-			free((*it)->sendqueue.top().data);
-			(*it)->sendqueue.pop();
+			free((*it)->sendqueue.front().data);
+			(*it)->sendqueue.pop_front();
 		}
 
 		ioctl((*it)->fd, 0);
@@ -1582,8 +1582,8 @@ void cCA::ci_removed(eDVBCISlot *slot)
 
 	while (slot->sendqueue.size())
 	{
-		free(slot->sendqueue.top().data);
-		slot->sendqueue.pop();
+		free(slot->sendqueue.front().data);
+		slot->sendqueue.pop_front();
 	}
 	slot->camIsReady = false;
 	usleep(100000);
@@ -1678,12 +1678,12 @@ FROM_FIRST:
 					/* only writing any data here while status = eDataWrite */
 					if (!slot->sendqueue.empty())
 					{
-						const queueData &qe = slot->sendqueue.top();
+						const queueData &qe = slot->sendqueue.front();
 						int res = write(slot->fd, qe.data, qe.len);
 						if (res >= 0 && (unsigned int)res == qe.len)
 						{
 							free(qe.data);
-							slot->sendqueue.pop();
+							slot->sendqueue.pop_front();
 						}
 						else
 						{

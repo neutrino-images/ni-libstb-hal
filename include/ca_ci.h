@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <asm/types.h>
 #include <pthread.h>
+#include <deque>
 #include <list>
 #include <queue>
 #include <vector>
@@ -178,17 +179,12 @@ typedef enum
 
 struct queueData
 {
-	__u8 prio;
 	unsigned char *data;
 	unsigned int len;
-	queueData(unsigned char *_data, unsigned int _len, __u8 _prio = 0)
-		: prio(_prio), data(_data), len(_len)
+	queueData(unsigned char *_data, unsigned int _len)
+		: data(_data), len(_len)
 	{
 
-	}
-	bool operator < (const struct queueData &a) const
-	{
-		return prio < a.prio;
 	}
 };
 
@@ -247,7 +243,7 @@ typedef struct
 
 	int counter;
 	CaIdVector cam_caids;
-	std::priority_queue<queueData> sendqueue;
+	std::deque<queueData> sendqueue;
 
 	std::vector<u16> pids;
 

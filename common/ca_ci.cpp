@@ -104,7 +104,7 @@ bool cCA::checkQueueSize(eDVBCISlot *slot)
 void cCA::write_ci_info(int slot, CaIdVector caids)
 {
 	char buf[255];
-	char mname[200];
+	char mname[256];	/* a module tells the length of its name in one byte */
 	char fname[32];
 	int count, cx, cy, i;
 	snprintf(fname, sizeof(fname), "/tmp/ci-slot%d", slot);
@@ -112,8 +112,7 @@ void cCA::write_ci_info(int slot, CaIdVector caids)
 	FILE *fd = fopen(fname, "w");
 	if (fd == NULL)
 		return;
-	snprintf(buf, sizeof(buf), "%s\n", mname);
-	fputs(buf, fd);
+	fprintf(fd, "%s\n", mname);
 	if (caids.size() > 40)
 		count = 40;
 	else

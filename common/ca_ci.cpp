@@ -677,7 +677,23 @@ static int capmtListPos(const unsigned char *cabuf)
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 static bool lostTuner(int number);
+static bool readsModule(int number, int slot);
 #endif
+
+/* Whatever is asked for next is new to the slot. */
+static void forgetServices(eDVBCISlot *slot)
+{
+	slot->routed = false;
+	slot->newCapmt = false;
+	slot->firstCapmt = true;
+	slot->ci_use_count = 0;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+}
 
 /* erstmal den capmt wie er von Neutrino kommt in den Slot puffern */
 bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, u32 calen, const unsigned char * /*rawpmt*/, u32 /*rawlen*/, enum CA_SLOT_TYPE /*SlotType*/, unsigned char scrambled, ca_map_t cm, int mode, bool enabled)
@@ -726,6 +742,19 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 		printf("%s frontend %d has lost its tuner, no ci for it\n", FILENAME, source);
 		return true;
 	}
+	/* What a slot holds is over when its tuner is at another transponder now
+	   or gone, or when the input of that tuner does not read the module any
+	   more. The program behind a vtuner sets it back when it ends. */
+	for (SlotIt it = slot_data.begin(); it != slot_data.end(); ++it)
+	{
+		bool over;
+		if ((*it)->source == source)
+			over = (*it)->TP != TP || ((*it)->routed && !readsModule(source, (*it)->slot));
+		else
+			over = (*it)->ci_use_count > 0 && lostTuner((*it)->source);
+		if (over)
+			forgetServices(*it);
+	}
 #endif
 	SlotIt It = FindFreeSlot(TP, source, SID, cm, scrambled);
 
@@ -753,10 +782,9 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 				else
 				{
 					SendNullPMT((eDVBCISlot *)(*It2));
+					forgetServices(*It2);
 					(*It2)->scrambled = 0;
 					(*It2)->TP = 0;
-					for (int j = 0; j < CI_MAX_MULTI; j++)
-						(*It2)->SID[j] = 0;
 				}
 			}
 		}
@@ -767,7 +795,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 				sid_found = true;
 		}
 
-		if ((*It)->multi && (*It)->TP == TP && (*It)->source == source && !sid_found && (*It)->ci_use_count < CI_MAX_MULTI)
+		if ((*It)->multi && (*It)->TP == TP && (*It)->source == source && !sid_found && (*It)->ci_use_count > 0 && (*It)->ci_use_count < CI_MAX_MULTI)
 		{
 			(*It)->SID[(*It)->ci_use_count] = SID;
 			(*It)->ci_use_count++;
@@ -800,6 +828,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 			if (!checkLiveSlot && mode && (*It)->source != source)
 				setInputSource((eDVBCISlot *)(*It), false);
+			(*It)->routed = false;
 #endif
 			(*It)->source = source;
 			(*It)->pmtlen = calen;
@@ -867,7 +896,10 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 		for (it = slot_data.begin(); it != slot_data.end() && !serving; ++it)
 		{
 			if ((*it)->source == source && (*it)->init)
+			{
 				setInputSource((eDVBCISlot *)(*it), false);
+				forgetServices(*it);
+			}
 		}
 		releaseInputs();
 #endif
@@ -1330,12 +1362,14 @@ void cCA::setRoute(eDVBCISlot *slot)
 {
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 	releaseInputs();
+	slot->routed = false;
 	if (lostTuner(slot->source))
 	{
 		printf("%s frontend %d has lost its tuner, ci%d not set to it\n", FILENAME, slot->source, slot->slot);
 		return;
 	}
 	setInputSource(slot, true);
+	slot->routed = readsModule(slot->source, slot->slot);
 #endif
 	setSource(slot);
 }
@@ -1459,6 +1493,7 @@ void cCA::clearSlot(eDVBCISlot *slot)
 
 	slot->newPids = false;
 	slot->newCapmt = false;
+	slot->routed = false;
 	slot->multi = false;
 	for (int j = 0; j < CI_MAX_MULTI; j++)
 	{

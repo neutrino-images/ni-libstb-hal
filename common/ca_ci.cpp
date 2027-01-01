@@ -1147,6 +1147,21 @@ static bool orphanedInput(int number)
 	return tied && frontendGone(number);
 }
 
+/* the input of the tuner comes out of the module in this slot */
+static bool readsModule(int number, int slot)
+{
+	char ci[16];
+
+	snprintf(ci, sizeof(ci), "CI%d", slot);
+	return muxValueStarts("input", number, "", ci);
+}
+
+/* the input comes out of a module in another slot than this one */
+static bool otherModule(int number, int slot)
+{
+	return muxValueStarts("input", number, "", "CI") && !readsModule(number, slot);
+}
+
 void cCA::setInputs()
 {
 	char input[64];
@@ -1194,7 +1209,7 @@ void cCA::setInputSource(eDVBCISlot *slot, bool ci)
 {
 	char buf[64];
 	printf("%s set input%d to %s%d\n", FILENAME, slot->source, ci ? "ci" : "tuner", ci ? slot->slot : slot->source);
-	if (orphanedInput(slot->source))
+	if (orphanedInput(slot->source) || (!ci && otherModule(slot->source, slot->slot)))
 		return;
 	snprintf(buf, 64, "/proc/stb/tsmux/input%d", slot->source);
 	FILE *input = fopen(buf, "wb");
@@ -1693,7 +1708,8 @@ FROM_FIRST:
 		if (!slot->init && slot->camIsReady && last_source > -1)
 		{
 			slot->source = (u8)last_source;
-			setRoute(slot);
+			if (!otherModule(slot->source, slot->slot))
+				setRoute(slot);
 			last_source = -1;
 		}
 #endif

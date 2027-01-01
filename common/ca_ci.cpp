@@ -869,6 +869,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 			if ((*it)->source == source && (*it)->init)
 				setInputSource((eDVBCISlot *)(*it), false);
 		}
+		releaseInputs();
 #endif
 		printf("No free ci-slot\n");
 	}
@@ -1114,8 +1115,16 @@ void cCA::setSource(eDVBCISlot *slot)
 }
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-/* the inputs in /proc/stb/tsmux, as many as there can be with vtuners */
+/* the inputs in /proc/stb/tsmux, one for each tuner: those of the box, which
+   are set at the start, and as many as there can be with vtuners */
 #define TSMUX_INPUTS_MAX 24	/* tuner A to X */
+#if BOXMODEL_VUULTIMO4K
+#define TSMUX_INPUTS 24		/* tuner A to X */
+#elif BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
+#define TSMUX_INPUTS 16		/* tuner A to P */
+#else
+#define TSMUX_INPUTS 4		/* tuner A to D */
+#endif
 
 static std::string getTunerLetter(int number)
 {
@@ -1224,21 +1233,43 @@ std::set<int> cCA::askTuners(int number)
 	return gone;
 }
 
+/* the stream of the tuner itself, past the modules */
+static bool resetInput(int number)
+{
+	char buf[64];
+
+	snprintf(buf, sizeof(buf), "/proc/stb/tsmux/input%d", number);
+	FILE *input = fopen(buf, "wb");
+	if (!input)
+		return false;
+	printf("set input%d to tuner %s\n", number, getTunerLetter(number).c_str());
+	fprintf(input, "%s", getTunerLetter(number).c_str());
+	fclose(input);
+	return true;
+}
+
+/* A module has the stream of one tuner. The input of any other tuner that
+   still points to it is set back: its channels would stay dark, and a scan or
+   a stream from that tuner would get the transponder of the other one. */
+void cCA::releaseInputs()
+{
+	for (int number = 0; number < TSMUX_INPUTS_MAX; number++)
+	{
+		if (!muxValueStarts("input", number, "", "CI"))
+			continue;
+		bool used = false;
+		for (SlotIt it = slot_data.begin(); it != slot_data.end() && !used; ++it)
+			used = (*it)->camIsReady && (*it)->source == number && !otherModule(number, (*it)->slot);
+		if (!used && !orphanedInput(number))
+			resetInput(number);
+	}
+}
+
 void cCA::setInputs()
 {
-	char input[64];
 	char choices[64];
-	FILE *fd = 0;
 
-#if BOXMODEL_VUULTIMO4K
-	for (int number = 0; number < 24; number++) // tuner A to X, input 0 to 23
-#else
-#if BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
-	for (int number = 0; number < 16; number++) // tuner A to P, input 0 to 15
-#else
-	for (int number = 0; number < 4; number++) // tuner A to D, input 0 to 3
-#endif
-#endif
+	for (int number = 0; number < TSMUX_INPUTS; number++)
 	{
 		snprintf(choices, 64, "/proc/stb/tsmux/input%d_choices", number);
 		if (access(choices, R_OK) < 0)
@@ -1252,19 +1283,10 @@ void cCA::setInputs()
 			printf("input%d: its tuner is gone, not touched\n", number);
 			continue;
 		}
-		snprintf(input, 64, "/proc/stb/tsmux/input%d", number);
-		fd = fopen(input, "wb");
-		if (fd)
-		{
-			printf("set input%d to tuner %s\n", number, getTunerLetter(number).c_str());
-			fprintf(fd, "%s", getTunerLetter(number).c_str());
-			fclose(fd);
-		}
-		else
-		{
+		if (!resetInput(number))
 			printf("no input%d\n", number);
-		}
 	}
+	releaseInputs();
 }
 
 void cCA::setInputSource(eDVBCISlot *slot, bool ci)
@@ -1273,104 +1295,24 @@ void cCA::setInputSource(eDVBCISlot *slot, bool ci)
 	printf("%s set input%d to %s%d\n", FILENAME, slot->source, ci ? "ci" : "tuner", ci ? slot->slot : slot->source);
 	if (orphanedInput(slot->source) || (!ci && otherModule(slot->source, slot->slot)))
 		return;
+	if (!ci)
+	{
+		resetInput(slot->source);
+		return;
+	}
 	snprintf(buf, 64, "/proc/stb/tsmux/input%d", slot->source);
 	FILE *input = fopen(buf, "wb");
 
 	if (input > (void *)0)
 	{
-		if (ci)
+		switch (slot->slot)
 		{
-			switch (slot->slot)
-			{
-				case 0:
-					fprintf(input, "CI0");
-					break;
-				case 1:
-					fprintf(input, "CI1");
-					break;
-			}
-		}
-		else
-		{
-			switch (slot->source)
-			{
-				case TUNER_A:
-					fprintf(input, "A");
-					break;
-				case TUNER_B:
-					fprintf(input, "B");
-					break;
-				case TUNER_C:
-					fprintf(input, "C");
-					break;
-				case TUNER_D:
-					fprintf(input, "D");
-					break;
-#if BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUULTIMO4K || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
-				case TUNER_E:
-					fprintf(input, "E");
-					break;
-				case TUNER_F:
-					fprintf(input, "F");
-					break;
-				case TUNER_G:
-					fprintf(input, "G");
-					break;
-				case TUNER_H:
-					fprintf(input, "H");
-					break;
-				case TUNER_I:
-					fprintf(input, "I");
-					break;
-				case TUNER_J:
-					fprintf(input, "J");
-					break;
-				case TUNER_K:
-					fprintf(input, "K");
-					break;
-				case TUNER_L:
-					fprintf(input, "L");
-					break;
-				case TUNER_M:
-					fprintf(input, "M");
-					break;
-				case TUNER_N:
-					fprintf(input, "N");
-					break;
-				case TUNER_O:
-					fprintf(input, "O");
-					break;
-				case TUNER_P:
-					fprintf(input, "P");
-					break;
-#if BOXMODEL_VUULTIMO4K
-				case TUNER_Q:
-					fprintf(input, "Q");
-					break;
-				case TUNER_R:
-					fprintf(input, "R");
-					break;
-				case TUNER_S:
-					fprintf(input, "S");
-					break;
-				case TUNER_T:
-					fprintf(input, "T");
-					break;
-				case TUNER_U:
-					fprintf(input, "U");
-					break;
-				case TUNER_V:
-					fprintf(input, "V");
-					break;
-				case TUNER_W:
-					fprintf(input, "W");
-					break;
-				case TUNER_X:
-					fprintf(input, "X");
-					break;
-#endif
-#endif
-			}
+			case 0:
+				fprintf(input, "CI0");
+				break;
+			case 1:
+				fprintf(input, "CI1");
+				break;
 		}
 		fclose(input);
 	}
@@ -1387,6 +1329,7 @@ std::set<int> cCA::askTuners(int)
 void cCA::setRoute(eDVBCISlot *slot)
 {
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	releaseInputs();
 	if (lostTuner(slot->source))
 	{
 		printf("%s frontend %d has lost its tuner, ci%d not set to it\n", FILENAME, slot->source, slot->slot);
@@ -1489,7 +1432,7 @@ void cCA::clearSlot(eDVBCISlot *slot)
 	slot->camIsReady = false;
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 	last_source = (int)slot->source;
-	setInputSource(slot, false);
+	releaseInputs();
 #endif
 	if (slot->hasCCManager)
 		slot->ccmgrSession->ci_ccmgr_doClose(slot);
@@ -1758,6 +1701,8 @@ FROM_FIRST:
 				slot->source = (u8)last_source;
 				if (!otherModule(slot->source, slot->slot))
 					setRoute(slot);
+				else
+					releaseInputs();
 				last_source = -1;
 			}
 		}

@@ -307,6 +307,8 @@ class cCA
 		void setInputSource(eDVBCISlot *slot, bool ci);
 		/// send the stream of the slot's tuner through its module
 		void setRoute(eDVBCISlot *slot);
+		/// set back the inputs of tuners that a module has left
+		void releaseInputs();
 		/// ask the driver which tuners are gone
 		std::set<int> askTuners(int number = -1);
 		/// check if data in queue

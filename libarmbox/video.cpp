@@ -331,6 +331,13 @@ void write_frame(AVFrame *in_frame, int fd)
 							pkt.data[4] = pkt.data[5] = 0x00;
 						}
 						write_all(fd, pkt.data, pkt.size);
+#if BOXMODEL_HISILICON
+						/* The decoder starts on a picture only when the next one
+						 * begins behind it. A single one waits there until
+						 * VIDEO_STOP, which now and then loses it. */
+						write_all(fd, pes_header, sizeof(pes_header));
+						write_all(fd, pkt.data, pkt.size);
+#endif
 						av_packet_unref(&pkt);
 					}
 				}

@@ -2,6 +2,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <linux/dvb/ca.h>
+#include <linux/dvb/frontend.h>
+#include <errno.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -885,53 +887,75 @@ void cCA::extractPids(eDVBCISlot *slot)
 }
 #endif
 
+/* what vtunerNumber() says about a frontend that is not a vtuner */
+enum { NIM_UNKNOWN = -3, NIM_NONE = -2, NIM_OF_BOX = -1 };
+
 /*
- * A frontend fed through a vtuner device (named "remote tuner <n>" by
- * neutrino's tuner sharing) has no tuner input of its own in the tsmux:
- * its stream reaches the CI as VTUNER<n>. Returns that name if the
- * frontend is such a vtuner and the CI slot offers it, else "".
+ * The number of the vtuner device that feeds a frontend: neutrino's tuner
+ * sharing calls its socket "remote tuner <n>". NIM_OF_BOX if the frontend
+ * belongs to a socket with another name, NIM_NONE if to none of them or to
+ * one that is called a VTUNER without a number we know. Where the driver
+ * does not tell the frontend of a socket, the socket has its own number;
+ * only a vtuner is taken from that, everything else is NIM_UNKNOWN.
  */
-static std::string vtunerSource(int slot, int frontend)
+static int vtunerNumber(int frontend)
 {
-	std::string ret;
+	int ret = NIM_UNKNOWN;
 	FILE *f = fopen("/proc/bus/nim_sockets", "r");
 	if (!f)
 		return ret;
 	char line[256];
 	int socket_no = -1, dev = -1, vtuner = -1;
-	bool done = false;
-	while (!done)
+	bool unnumbered = false;
+	bool eof = false;
+	while (!eof && ret < 0)
 	{
-		bool eof = !fgets(line, sizeof(line), f);
-		int n;
+		eof = !fgets(line, sizeof(line), f);
+		int n = -1;
 		if (eof || sscanf(line, "NIM Socket %d:", &n) == 1)
 		{
 			/* end of the previous socket's block */
-			if (vtuner >= 0 && (dev >= 0 ? dev : socket_no) == frontend)
-				done = true;
-			else
-			{
-				socket_no = n;
-				dev = vtuner = -1;
-			}
-			if (eof)
-				break;
+			bool same = (dev >= 0 ? dev : socket_no) == frontend;
+			if (same && vtuner >= 0)
+				ret = vtuner;
+			else if (same && unnumbered)
+				ret = NIM_NONE;
+			else if (dev == frontend)
+				ret = NIM_OF_BOX;
+			socket_no = n;
+			dev = vtuner = -1;
+			unnumbered = false;
 			continue;
 		}
 		int v;
 		if (sscanf(line, " Name: remote tuner %d", &v) == 1)
 			vtuner = v;
-		sscanf(line, " Frontend_Device: %d", &dev);
+		else if (strstr(line, "Name:") && strstr(line, "VTUNER"))
+			unnumbered = true;
+		if (sscanf(line, " Frontend_Device: %d", &dev) == 1 && ret == NIM_UNKNOWN)
+			ret = NIM_NONE;
 	}
 	fclose(f);
-	if (!done)
+	return ret;
+}
+
+/*
+ * The stream of a vtuner has no letter in the tsmux like that of a tuner of
+ * the box, it reaches the CI as VTUNER<n>. Returns that name if the frontend
+ * is a vtuner and the CI slot offers it, else "".
+ */
+static std::string vtunerSource(int slot, int frontend)
+{
+	std::string ret;
+	int vtuner = vtunerNumber(frontend);
+	if (vtuner < 0)
 		return ret;
 
 	/* room for "VTUNER" and any int */
 	char name[sizeof("VTUNER") + 11], buf[64], choices[256] = "";
 	snprintf(name, sizeof(name), "VTUNER%d", vtuner);
 	snprintf(buf, sizeof(buf), "/proc/stb/tsmux/ci%d_input_choices", slot);
-	f = fopen(buf, "r");
+	FILE *f = fopen(buf, "r");
 	if (!f)
 		return ret;
 	if (!fgets(choices, sizeof(choices), f))
@@ -1069,22 +1093,45 @@ static bool muxValueStarts(const char *name, int number, const char *tail, const
 	return strncmp(value, with, strlen(with)) == 0;
 }
 
-/* The input of a tuner that is gone (a vtuner whose program was killed) while
-   it or a module still points to the other: writing to it is an oops in the
-   hd51 driver. The next vtuner on that frontend puts both back. */
-static bool orphanedInput(int number)
+/* Only a vtuner can go, when the program that feeds it ends. The node of its
+   frontend stays as long as another program has that open; the driver answers
+   ENODEV then. It is not asked about a tuner of the box, nor when it does not
+   tell which ones these are. */
+static bool frontendGone(int number)
 {
 	char buf[64];
+	struct dvb_frontend_info info;
 
 	snprintf(buf, sizeof(buf), "/dev/dvb/adapter0/frontend%d", number);
-	if (access(buf, F_OK) == 0)
-		return false;
-	if (muxValueStarts("input", number, "", "CI"))
+	if (access(buf, F_OK) != 0)
 		return true;
-	for (int i = 0; i < 4; i++)
-		if (muxValueStarts("ci", i, "_input", "VTUNER"))
-			return true;
-	return false;
+	int nim = vtunerNumber(number);
+	if (nim == NIM_OF_BOX || nim == NIM_UNKNOWN)
+		return false;
+	int fd = open(buf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return errno == ENOENT || errno == ENODEV || errno == ENXIO;
+	bool gone = ioctl(fd, FE_GET_INFO, &info) < 0 && errno == ENODEV;
+	close(fd);
+	return gone;
+}
+
+/* The frontend was a vtuner and has no tuner behind it now. */
+static bool lostTuner(int number)
+{
+	int vtuner = vtunerNumber(number);
+	return vtuner != NIM_OF_BOX && vtuner != NIM_UNKNOWN && frontendGone(number);
+}
+
+/* The input of a tuner that is gone while it or a module still points to the
+   other: writing to it is an oops in the hd51 driver. Both are written anew
+   when a module is next used on that frontend, once a tuner is there again. */
+static bool orphanedInput(int number)
+{
+	bool tied = muxValueStarts("input", number, "", "CI");
+	for (int i = 0; i < 4 && !tied; i++)
+		tied = muxValueStarts("ci", i, "_input", "VTUNER");
+	return tied && frontendGone(number);
 }
 
 void cCA::setInputs()
@@ -1239,6 +1286,21 @@ void cCA::setInputSource(eDVBCISlot *slot, bool ci)
 	}
 }
 #endif
+
+/* The stream of the slot's tuner goes to its module, and that tuner gets what
+   comes out of it. */
+void cCA::setRoute(eDVBCISlot *slot)
+{
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	if (lostTuner(slot->source))
+	{
+		printf("%s frontend %d has lost its tuner, ci%d not set to it\n", FILENAME, slot->source, slot->slot);
+		return;
+	}
+	setInputSource(slot, true);
+#endif
+	setSource(slot);
+}
 
 cCA::cCA(int Slots)
 {
@@ -1669,12 +1731,7 @@ bool cCA::SendCaPMT(eDVBCISlot *slot)
 {
 	printf("%s -> %s\n", FILENAME, __func__);
 	if (slot->fd >= 0)
-	{
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		setInputSource(slot, true);
-#endif
-		setSource(slot);
-	}
+		setRoute(slot);
 	if ((slot->fd >= 0) && (slot->camIsReady))
 	{
 		if (slot->hasCAManager)

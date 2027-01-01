@@ -307,6 +307,8 @@ class cCA
 		void setSource(eDVBCISlot *slot);
 		/// set demux source
 		void setInputSource(eDVBCISlot *slot, bool ci);
+		/// send the stream of the slot's tuner through its module
+		void setRoute(eDVBCISlot *slot);
 		/// check if data in queue
 		bool checkQueueSize(eDVBCISlot *slot);
 		enum CA_INIT_MASK initMask;

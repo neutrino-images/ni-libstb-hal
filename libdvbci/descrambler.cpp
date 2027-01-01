@@ -25,6 +25,12 @@ static int desc_user_count = 0;
    ciplushelper talks to it; the ca devices refuse the CI+ keys there. */
 #define CIPLUS_SLOTS 2
 static int slot_fd[CIPLUS_SLOTS] = { -1, -1 };
+/* the program number currently keyed on each slot device, -1 = none. The
+   driver keeps one descrambling context per program and only drops it when the
+   device is closed; on a channel switch the old program must be released, or
+   its contexts pile up and after a few zaps nothing descrambles (black). Zgemma's
+   ciplushelper closes the slot device per program for the same reason. */
+static int slot_program[CIPLUS_SLOTS] = { -1, -1 };
 
 #define CIPLUS_SET_KEY 0
 
@@ -232,6 +238,7 @@ void descrambler_close(void)
 		descrambler_slot_clear_key(i, 0);
 		close(slot_fd[i]);
 		slot_fd[i] = -1;
+		slot_program[i] = -1;
 	}
 }
 
@@ -285,6 +292,24 @@ int descrambler_slot_set_key(int slot, int program, int parity, const unsigned c
 {
 	struct ciplus_key k;
 
+	if (slot < 0 || slot >= CIPLUS_SLOTS)
+		return -1;
+
+	/* a different program than last time: release the old one's context in the
+	   driver (clear, then close so it is really dropped) and reopen fresh, the
+	   way ciplushelper does per program. Without this the driver's per-program
+	   contexts accumulate over channel switches until it stops descrambling. */
+	if (slot_program[slot] >= 0 && slot_program[slot] != program)
+	{
+		descrambler_slot_clear_key(slot, slot_program[slot]);
+		if (slot_fd[slot] >= 0)
+		{
+			close(slot_fd[slot]);
+			slot_fd[slot] = -1;
+		}
+		slot_program[slot] = -1;
+	}
+
 	if (!descrambler_slot_open(slot))
 		return -1;
 
@@ -294,7 +319,10 @@ int descrambler_slot_set_key(int slot, int program, int parity, const unsigned c
 	k.cipher = CIPLUS_CIPHER_AES;
 	memcpy(k.key, data, sizeof(k.key));
 	memcpy(k.iv, data + 16, sizeof(k.iv));
-	return descrambler_slot_send(slot, &k);
+	if (descrambler_slot_send(slot, &k) < 0)
+		return -1;
+	slot_program[slot] = program;
+	return 0;
 }
 
 int descrambler_slot_clear_key(int slot, int program)
@@ -307,5 +335,7 @@ int descrambler_slot_clear_key(int slot, int program)
 	memset(&k, 0, sizeof(k));
 	k.program = program;
 	k.clear = 1;
-	return descrambler_slot_send(slot, &k);
+	int ret = descrambler_slot_send(slot, &k);
+	slot_program[slot] = -1;
+	return ret;
 }

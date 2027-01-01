@@ -649,6 +649,10 @@ static int capmtListPos(const unsigned char *cabuf)
 	return 4 + (cabuf[3] & 0x7F);
 }
 
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+static bool lostTuner(int number);
+#endif
+
 /* erstmal den capmt wie er von Neutrino kommt in den Slot puffern */
 bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, u32 calen, const unsigned char * /*rawpmt*/, u32 /*rawlen*/, enum CA_SLOT_TYPE /*SlotType*/, unsigned char scrambled, ca_map_t cm, int mode, bool enabled)
 {
@@ -686,6 +690,15 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 
 	if (calen == 0)
 		return true;
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	/* With every channel that starts the caller sends those it has again,
+	   also one whose tuner is gone. That one would take the module away. */
+	if (lostTuner(source))
+	{
+		printf("%s frontend %d has lost its tuner, no ci for it\n", FILENAME, source);
+		return true;
+	}
+#endif
 	SlotIt It = FindFreeSlot(TP, source, SID, cm, scrambled);
 
 	if (It != slot_data.end())

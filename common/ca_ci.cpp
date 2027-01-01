@@ -1693,7 +1693,7 @@ FROM_FIRST:
 		if (!slot->init && slot->camIsReady && last_source > -1)
 		{
 			slot->source = (u8)last_source;
-			setInputSource(slot, true);
+			setRoute(slot);
 			last_source = -1;
 		}
 #endif

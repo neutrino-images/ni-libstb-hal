@@ -87,6 +87,14 @@ int system_rev = 0;
 
 static bool stillpicture = false;
 
+#if BOXMODEL_HISILICON
+/* HiSilicon takes no picture from memory on a decoder with live audio, and
+ * starting the audio removes one shown before (radio mode): still pictures
+ * therefore go to the second decoder, which is the one for PiP. */
+#define STILL_DEVNUM 1
+static int still_fd = -1;
+#endif
+
 static const char *VDEV[] =
 {
 	"/dev/dvb/adapter0/video0",
@@ -253,6 +261,11 @@ void init_parameters(AVFrame *in_frame, AVCodecContext *codec_context)
 	codec_context->gop_size = 10; /* emit one intra frame every ten frames */
 	codec_context->max_b_frames = 1;
 	codec_context->pix_fmt = AV_PIX_FMT_YUV420P;
+#if BOXMODEL_HISILICON
+	/* a single picture gets quantizer 5 whatever the bit rate says, fix a finer one */
+	codec_context->flags |= AV_CODEC_FLAG_QSCALE;
+	codec_context->global_quality = 3 * FF_QP2LAMBDA;
+#endif
 }
 
 void write_frame(AVFrame *in_frame, int fd)
@@ -281,6 +294,7 @@ void write_frame(AVFrame *in_frame, int fd)
 				get_packet_defaults(&pkt);
 #endif
 				/* encode the image */
+				in_frame->quality = codec_context->global_quality;
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57,37,100)
 				int got_output = 0;
 				int ret = avcodec_encode_video2(codec_context, &pkt, in_frame, &got_output);
@@ -583,6 +597,11 @@ cVideo::~cVideo(void)
 
 void cVideo::openDevice(void)
 {
+#if BOXMODEL_HISILICON
+	/* PiP needs the decoder a still picture sits on */
+	if (devnum == STILL_DEVNUM)
+		CloseStill();
+#endif
 	int n = 0;
 	hal_debug("#%d: %s\n", devnum, __func__);
 	/* todo: this fd checking is racy, should be protected by a lock */
@@ -881,16 +900,34 @@ bool cVideo::ShowPicture(const char *fname)
 	if (fd >= 0)
 	{
 		usleep(50000);//workaround for switch to radiomode
+		int dec = fd;
+#if BOXMODEL_HISILICON
+		CloseStill();
+		still_fd = open(VDEV[STILL_DEVNUM], O_RDWR | O_CLOEXEC);
+		if (still_fd < 0)
+		{
+			hal_info("%s: cannot open %s: %m\n", __func__, VDEV[STILL_DEVNUM]);
+			return ret;
+		}
+		dec = still_fd;
+		/* full screen, PiP leaves its small window behind */
+		proc_put(VMPEG_dst_left[STILL_DEVNUM], "0", 1);
+		proc_put(VMPEG_dst_top[STILL_DEVNUM], "0", 1);
+		proc_put(VMPEG_dst_width[STILL_DEVNUM], "2d0", 3);	/* 720 */
+		proc_put(VMPEG_dst_height[STILL_DEVNUM], "240", 3);	/* 576 */
+		proc_put(VMPEG_dst_apply[STILL_DEVNUM], "1", 1);
+		proc_put(VMPEG_visible[STILL_DEVNUM], "1", 1);
+#endif
 		stillpicture = true;
-		ioctl(fd, VIDEO_SET_STREAMTYPE, VIDEO_STREAMTYPE_MPEG2); // set to mpeg2
-		ioctl(fd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_MEMORY);
-		ioctl(fd, VIDEO_PLAY);
-		ioctl(fd, VIDEO_CONTINUE);
-		ioctl(fd, VIDEO_CLEAR_BUFFER);
-		image_to_mpeg2(fname, fd);
+		ioctl(dec, VIDEO_SET_STREAMTYPE, VIDEO_STREAMTYPE_MPEG2); // set to mpeg2
+		ioctl(dec, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_MEMORY);
+		ioctl(dec, VIDEO_PLAY);
+		ioctl(dec, VIDEO_CONTINUE);
+		ioctl(dec, VIDEO_CLEAR_BUFFER);
+		image_to_mpeg2(fname, dec);
 		unsigned char iframe[8192];
 		memset(iframe, 0xff, sizeof(iframe));
-		write_all(fd, iframe, 8192);
+		write_all(dec, iframe, 8192);
 		/* VIDEO_STOP freezes what the decoder shows by then. The E4HD 4K
 		 * Ultra and the identical Protek 4K take longer to put the picture
 		 * out, e.g. after a web TV channel in another format; stopped after
@@ -900,8 +937,8 @@ bool cVideo::ShowPicture(const char *fname)
 #else
 		usleep(150000);
 #endif
-		ioctl(fd, VIDEO_STOP, 0);
-		ioctl(fd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
+		ioctl(dec, VIDEO_STOP, 0);
+		ioctl(dec, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
 		ret = true;
 	}
 	return ret;
@@ -911,9 +948,47 @@ void cVideo::StopPicture()
 {
 	hal_debug("%s\n", __func__);
 	stillpicture = false;
+	CloseStill();
 	Stop(1);
 	closeDevice();
 	openDevice();
+}
+
+/* A still picture on the second decoder stays until it is closed, whatever the
+ * first one plays meanwhile. Nothing to do where pictures use the first. */
+void cVideo::CloseStill()
+{
+#if BOXMODEL_HISILICON
+	if (still_fd < 0)
+		return;
+	close(still_fd);
+	/* The window keeps the frozen picture after close(), and the handle that
+	   froze it ignores the blanking stop (it still reports success): only a
+	   new one takes the picture off. */
+	still_fd = open(VDEV[STILL_DEVNUM], O_RDWR | O_CLOEXEC);
+	if (still_fd >= 0)
+	{
+		ioctl(still_fd, VIDEO_STOP, 1);
+		close(still_fd);
+		still_fd = -1;
+	}
+	else
+		hal_info("%s: cannot open %s: %m\n", __func__, VDEV[STILL_DEVNUM]);
+	stillpicture = false;
+#endif
+}
+
+/* Whether PiP can have its decoder: the box has it, and neither a PiP nor a
+ * still picture is on it. */
+bool cVideo::PipDecoderFree(unsigned int pip)
+{
+	if (pip > 2 || pipVideoDecoder[pip] || access(VDEV[pip + 1], F_OK))
+		return false;
+#if BOXMODEL_HISILICON
+	if (pip + 1 == STILL_DEVNUM && still_fd >= 0)
+		return false;
+#endif
+	return true;
 }
 
 void cVideo::Standby(unsigned int bOn)
@@ -921,6 +996,7 @@ void cVideo::Standby(unsigned int bOn)
 	hal_debug("%s(%d)\n", __func__, bOn);
 	if (bOn)
 	{
+		CloseStill();
 		closeDevice();
 #if 0
 		setAVInput(AUX);

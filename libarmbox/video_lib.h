@@ -295,6 +295,8 @@ class cVideo
 		bool IsCECEventCurrent(int event);
 		bool ShowPicture(const char *fname);
 		void StopPicture();
+		void CloseStill();
+		static bool PipDecoderFree(unsigned int pip = 0);
 		void Standby(unsigned int bOn);
 		void ShowPig(int _x);
 		void Pig(int x, int y, int w, int h, int osd_w = 1064, int osd_h = 600, int startx = 0, int starty = 0, int endx = 1279, int endy = 719);

@@ -2,6 +2,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <errno.h>
+#include <pthread.h>
 #include <sys/fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -30,6 +33,188 @@
 	})
 
 #include <linux/soundcard.h>
+
+#if HAVE_ALSA
+#include <alsa/asoundlib.h>
+
+/* Where the kernel has no OSS, clips go out through ALSA. The state is not part
+ * of cAudio, because the frontend allocates that with the size it was built with.
+ * The lock keeps closeDevice() from closing the device under a decoder thread
+ * that is writing to it. That thread would take the lock again for its next block
+ * before anybody else gets it, so closing takes the owner away first, and
+ * alsa_write() gives up without one. */
+static snd_pcm_t *alsa_pcm = NULL;
+static snd_pcm_uframes_t alsa_frames = 0; /* written since the device was last prepared */
+static std::atomic<const cAudio *> alsa_owner(NULL);
+static pthread_mutex_t alsa_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool alsa_active(const cAudio *owner)
+{
+	return alsa_owner == owner;
+}
+
+/* The device fetches whole periods and stops late, so it also plays what lies
+ * behind the last sample, at the end of a clip as well as in a pause, when the
+ * decoder just stops writing. That would be sound from half a second ago, so
+ * the kernel shall keep the part of the buffer that is free silent. */
+static int alsa_silence_free_buffer(snd_pcm_t *pcm)
+{
+	snd_pcm_sw_params_t *params;
+	snd_pcm_uframes_t boundary;
+	int err = snd_pcm_sw_params_malloc(&params);
+	if (err < 0)
+		return err;
+	if ((err = snd_pcm_sw_params_current(pcm, params)) == 0
+		&& (err = snd_pcm_sw_params_get_boundary(params, &boundary)) == 0
+		&& (err = snd_pcm_sw_params_set_silence_threshold(pcm, params, 0)) == 0
+		&& (err = snd_pcm_sw_params_set_silence_size(pcm, params, boundary)) == 0)
+		err = snd_pcm_sw_params(pcm, params);
+	snd_pcm_sw_params_free(params);
+	return err;
+}
+
+/* Half a second of buffer, or what the device has, in four periods, and the
+ * device starts when the buffer is full. snd_pcm_set_params() sets up the same,
+ * but it chooses the period by its time. Where the rate is converted, that does
+ * not always narrow the period down to one number of frames, and then it gives
+ * up. */
+static int alsa_set_sizes(snd_pcm_t *pcm, unsigned int ch, unsigned int srate)
+{
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_sw_params_t *sw;
+	snd_pcm_uframes_t buffer = srate / 2, period;
+	int err;
+
+	snd_pcm_hw_params_alloca(&hw);
+	snd_pcm_sw_params_alloca(&sw);
+	/* the samples are in the byte order of the CPU, whatever the decoder says of them */
+	if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0
+		|| (err = snd_pcm_hw_params_set_rate_resample(pcm, hw, 1)) < 0
+		|| (err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0
+		|| (err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16)) < 0
+		|| (err = snd_pcm_hw_params_set_channels(pcm, hw, ch)) < 0
+		|| (err = snd_pcm_hw_params_set_rate(pcm, hw, srate, 0)) < 0
+		|| (err = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer)) < 0)
+		return err;
+	period = buffer / 4;
+	if ((err = snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, NULL)) < 0
+		|| (err = snd_pcm_hw_params(pcm, hw)) < 0
+		|| (err = snd_pcm_get_params(pcm, &buffer, &period)) < 0
+		|| (err = snd_pcm_sw_params_current(pcm, sw)) < 0
+		|| (err = snd_pcm_sw_params_set_start_threshold(pcm, sw, buffer / period * period)) < 0
+		|| (err = snd_pcm_sw_params_set_avail_min(pcm, sw, period)) < 0)
+		return err;
+	return snd_pcm_sw_params(pcm, sw);
+}
+
+static int alsa_set_params(snd_pcm_t *pcm, unsigned int ch, unsigned int srate)
+{
+	if (alsa_set_sizes(pcm, ch, srate) == 0)
+		return 0;
+	/* A device that has only some sizes of periods may not have one that fits the
+	 * buffer. This one then starts again with the period. */
+	return snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
+		ch, srate, 1, 500000);
+}
+
+static int alsa_open(const cAudio *owner, int ch, int srate)
+{
+	/* the card of the HiSilicon boxes, a USB one may have been found first */
+	int card = snd_card_get_index("HISIAIAO");
+	char dev[32];
+	snprintf(dev, sizeof(dev), "plughw:%d", card < 0 ? 0 : card);
+
+	int err = -EBUSY;
+	pthread_mutex_lock(&alsa_mutex);
+	if (!alsa_pcm)
+	{
+		snd_pcm_t *pcm;
+		/* waiting for a device that is in use would hang the decoder */
+		err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+		if (err == 0)
+		{
+			snd_pcm_nonblock(pcm, 0);
+			err = alsa_set_params(pcm, ch, srate);
+			if (err == 0)
+			{
+				int noisy = alsa_silence_free_buffer(pcm);
+				if (noisy < 0)
+					_hal_info(HAL_DEBUG_AUDIO, owner, "%s: no silence: %s\n", __func__, snd_strerror(noisy));
+				alsa_pcm = pcm;
+				alsa_frames = 0;
+				alsa_owner = owner;
+			}
+			else
+				snd_pcm_close(pcm);
+		}
+	}
+	pthread_mutex_unlock(&alsa_mutex);
+
+	_hal_info(HAL_DEBUG_AUDIO, owner, "%s: %s: %s\n", __func__, dev, err ? snd_strerror(err) : "ok");
+	return err ? -1 : 0;
+}
+
+static int alsa_write(const cAudio *owner, const unsigned char *buffer, int size)
+{
+	int tries = 3;
+	pthread_mutex_lock(&alsa_mutex);
+	snd_pcm_sframes_t left = alsa_pcm ? snd_pcm_bytes_to_frames(alsa_pcm, size) : -1;
+	while (left > 0 && alsa_active(owner))
+	{
+		snd_pcm_sframes_t n = snd_pcm_writei(alsa_pcm, buffer, left);
+		if (n > 0)
+		{
+			buffer += snd_pcm_frames_to_bytes(alsa_pcm, n);
+			left -= n;
+			alsa_frames += n;
+		}
+		/* a pause lets the device run dry, it has to be started again */
+		else if (--tries == 0 || snd_pcm_recover(alsa_pcm, n, 1) < 0)
+		{
+			_hal_info(HAL_DEBUG_AUDIO, owner, "%s: %s\n", __func__, snd_strerror(n));
+			break;
+		}
+		else
+			alsa_frames = 0;
+	}
+	pthread_mutex_unlock(&alsa_mutex);
+	return left == 0 ? size : -1;
+}
+
+static void alsa_close(bool drain)
+{
+	alsa_owner = NULL;
+	pthread_mutex_lock(&alsa_mutex);
+	if (alsa_pcm)
+	{
+		if (drain)
+		{
+			/* The device stops with the last sample it fetches, and what is still
+			 * on its way out then is lost. Let that be silence, and let it end with
+			 * a period: a rate the device does not have is converted by whole periods,
+			 * and behind the end of a begun one that adds what was there before. */
+			snd_pcm_uframes_t buffer, period;
+			if (snd_pcm_get_params(alsa_pcm, &buffer, &period) == 0)
+			{
+				snd_pcm_uframes_t frames = period + (period - alsa_frames % period) % period;
+				void *silence = calloc(frames, snd_pcm_frames_to_bytes(alsa_pcm, 1));
+				if (silence)
+					snd_pcm_writei(alsa_pcm, silence, frames);
+				free(silence);
+			}
+			snd_pcm_drain(alsa_pcm);
+		}
+		snd_pcm_close(alsa_pcm);
+		alsa_pcm = NULL;
+	}
+	pthread_mutex_unlock(&alsa_mutex);
+}
+#else
+static bool alsa_active(const cAudio *) { return false; }
+static int alsa_open(const cAudio *, int, int) { return -1; }
+static int alsa_write(const cAudio *, const unsigned char *, int) { return -1; }
+static void alsa_close(bool) { }
+#endif
 
 enum
 {
@@ -101,6 +286,8 @@ void cAudio::closeDevice(void)
 		close(mixer_fd);
 		mixer_fd = -1;
 	}
+	if (alsa_active(this))
+		alsa_close(false);
 }
 
 #ifndef AUDIO_SOURCE_HDMI
@@ -308,8 +495,10 @@ int cAudio::PrepareClipPlay(int ch, int srate, int bits, int little_endian)
 	clipfd = open(dsp_dev, O_WRONLY);
 	if (clipfd < 0)
 	{
+		/* only a missing device leads to ALSA, one that is in use does not */
+		bool missing = errno == ENOENT || errno == ENODEV || errno == ENXIO;
 		hal_info("%s open %s: %m\n", dsp_dev, __FUNCTION__);
-		return -1;
+		return missing ? alsa_open(this, ch, srate) : -1;
 	}
 	fcntl(clipfd, F_SETFD, FD_CLOEXEC);
 	/* no idea if we ever get little_endian == 0 */
@@ -389,6 +578,8 @@ int cAudio::WriteClip(unsigned char *buffer, int size)
 {
 	int ret, __attribute__((unused)) count = 1;
 	// hal_debug("cAudio::%s\n", __FUNCTION__);
+	if (alsa_active(this))
+		return alsa_write(this, buffer, size);
 	if (clipfd < 0)
 	{
 		hal_info("%s: clipfd not yet opened\n", __FUNCTION__);
@@ -421,6 +612,11 @@ int cAudio::StopClip()
 {
 	hal_info("cAudio::%s\n", __FUNCTION__);
 
+	if (alsa_active(this))
+	{
+		alsa_close(true);
+		return 0;
+	}
 	if (clipfd < 0)
 	{
 		hal_info("%s: clipfd not yet opened\n", __FUNCTION__);

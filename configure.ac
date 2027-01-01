@@ -82,6 +82,12 @@ if test x$BOXTYPE = xgeneric -a x$BOXMODEL != xraspi; then
 	PKG_CHECK_MODULES([SWRESAMPLE], [libswresample])
 fi
 
+if test x$BOXTYPE = xarmbox; then
+	PKG_CHECK_MODULES([ALSA], [alsa],
+		[AC_DEFINE(HAVE_ALSA, 1, [play audio clips through ALSA where /dev/dsp is missing])],
+		[AC_MSG_WARN([ALSA not found, audio clips need a kernel with /dev/dsp])])
+fi
+
 AC_ARG_ENABLE(flv2mpeg4,
 	AS_HELP_STRING(--enable-flv2mpeg4, use flv2mpeg4 libeplayer3),
 	,[enable_flv2mpeg4=no])

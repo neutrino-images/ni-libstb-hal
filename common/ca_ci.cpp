@@ -105,7 +105,7 @@ void cCA::write_ci_info(int slot, CaIdVector caids)
 {
 	char buf[255];
 	char mname[200];
-	char fname[20];
+	char fname[32];
 	int count, cx, cy, i;
 	snprintf(fname, sizeof(fname), "/tmp/ci-slot%d", slot);
 	ModuleName(CA_SLOT_TYPE_CI, slot, mname);
@@ -131,7 +131,7 @@ void cCA::write_ci_info(int slot, CaIdVector caids)
 
 void cCA::del_ci_info(int slot)
 {
-	char fname[20];
+	char fname[32];
 	snprintf(fname, sizeof(fname), "/tmp/ci-slot%d", slot);
 	if (access(fname, F_OK) == 0)
 		remove(fname);
@@ -1389,6 +1389,8 @@ cCA::cCA(int Slots)
 
 		slot->private_data = NULL;
 
+		/* of a module that was there when the program ended */
+		del_ci_info(i);
 		slot_data.push_back(slot);
 
 		sprintf(slot->ci_dev, ci_path, i);
@@ -1408,6 +1410,62 @@ cCA::cCA(int Slots)
 			}
 		}
 	}
+}
+
+/* What the slot knows about its module and the channels in there is over. */
+void cCA::clearSlot(eDVBCISlot *slot)
+{
+	slot->camIsReady = false;
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	last_source = (int)slot->source;
+	setInputSource(slot, false);
+#endif
+	if (slot->hasCCManager)
+		slot->ccmgrSession->ci_ccmgr_doClose(slot);
+	eDVBCISession::deleteSessions(slot);
+	slot->mmiSession = NULL;
+	slot->hasMMIManager = false;
+	slot->hasCAManager = false;
+	slot->hasCCManager = false;
+	slot->ccmgr_ready = false;
+	slot->hasDateTime = false;
+	slot->hasAppManager = false;
+	slot->mmiOpened = false;
+	slot->init = false;
+
+	slot->DataLast = false;
+	slot->DataRCV = false;
+	slot->SidBlackListed = false;
+	slot->bsids.clear();
+
+	slot->counter = 0;
+	slot->pollConnection = false;
+	sprintf(slot->name, "unknown module %d", slot->slot);
+	slot->cam_caids.clear();
+
+	slot->newPids = false;
+	slot->newCapmt = false;
+	slot->multi = false;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+	slot->TP = 0;
+	slot->ci_use_count = 0;
+	slot->pmtlen = 0;
+	slot->source = TUNER_A;
+	slot->camask = 0;
+	memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
+
+	while (slot->sendqueue.size())
+	{
+		free(slot->sendqueue.front().data);
+		slot->sendqueue.pop_front();
+	}
+	/* delete ci info file */
+	del_ci_info(slot->slot);
 }
 
 void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
@@ -1432,65 +1490,17 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 		 * thread to park in slot_pollthread(), but nothing confirms that
 		 * the slot thread has left the message it was handling. A CI+
 		 * authentication still running then works on the session data
-		 * and element buffers that ci_ccmgr_doClose() frees below, and on
-		 * sessions whose table entries deleteSessions() clears. The
-		 * teardown belongs in the slot thread: request the reset, let
-		 * slot_pollthread() close the sessions between two messages, and
-		 * wait for that. A handshake on the status alone does not do,
-		 * ci_inserted() and ci_removed() set it as well. Until then
-		 * ci_ccmgr_doClose() leaves the device key and the certificate
-		 * context allocated. */
+		 * and element buffers that ci_ccmgr_doClose() frees in
+		 * clearSlot(), and on sessions whose table entries
+		 * deleteSessions() clears. The teardown belongs in the slot
+		 * thread: request the reset, let slot_pollthread() close the
+		 * sessions between two messages, and wait for that. A handshake
+		 * on the status alone does not do, ci_inserted() and
+		 * ci_removed() set it as well. Until then ci_ccmgr_doClose()
+		 * leaves the device key and the certificate context allocated. */
 		(*it)->status = eStatusReset;
 		usleep(200000);
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		last_source = (int)(*it)->source;
-		setInputSource((eDVBCISlot *)(*it), false);
-#endif
-		if ((*it)->hasCCManager)
-			(*it)->ccmgrSession->ci_ccmgr_doClose((eDVBCISlot *)(*it));
-		eDVBCISession::deleteSessions((eDVBCISlot *)(*it));
-		(*it)->mmiSession = NULL;
-		(*it)->hasMMIManager = false;
-		(*it)->hasCAManager = false;
-		(*it)->hasCCManager = false;
-		(*it)->ccmgr_ready = false;
-		(*it)->hasDateTime = false;
-		(*it)->hasAppManager = false;
-		(*it)->mmiOpened = false;
-		(*it)->camIsReady = false;
-
-		(*it)->DataLast = false;
-		(*it)->DataRCV = false;
-		(*it)->SidBlackListed = false;
-		(*it)->bsids.clear();
-
-		(*it)->counter = 0;
-		(*it)->init = false;
-		(*it)->pollConnection = false;
-		sprintf((*it)->name, "unknown module %d", (*it)->slot);
-		(*it)->cam_caids.clear();
-
-		(*it)->newPids = false;
-		(*it)->newCapmt = false;
-		(*it)->multi = false;
-		for (int j = 0; j < CI_MAX_MULTI; j++)
-		{
-			(*it)->SID[j] = 0;
-			(*it)->recordUse[j] = false;
-			(*it)->liveUse[j] = false;
-		}
-		(*it)->TP = 0;
-		(*it)->ci_use_count = 0;
-		(*it)->pmtlen = 0;
-		(*it)->source = TUNER_A;
-		(*it)->camask = 0;
-		memset((*it)->pmtdata, 0, sizeof((*it)->pmtdata));
-
-		while ((*it)->sendqueue.size())
-		{
-			free((*it)->sendqueue.front().data);
-			(*it)->sendqueue.pop_front();
-		}
+		clearSlot(*it);
 
 		ioctl((*it)->fd, 0);
 		usleep(200000);
@@ -1526,52 +1536,8 @@ void cCA::ci_inserted(eDVBCISlot *slot)
 void cCA::ci_removed(eDVBCISlot *slot)
 {
 	printf("cam (%d) status changed ->cam now _not_ present\n", slot->slot);
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-	last_source = (int)slot->source;
-	setInputSource(slot, false);
-#endif
-	if (slot->hasCCManager)
-		slot->ccmgrSession->ci_ccmgr_doClose(slot);
-	eDVBCISession::deleteSessions(slot);
-	slot->mmiSession = NULL;
-	slot->hasMMIManager = false;
-	slot->hasCAManager = false;
-	slot->hasCCManager = false;
-	slot->ccmgr_ready = false;
-	slot->hasDateTime = false;
-	slot->hasAppManager = false;
-	slot->mmiOpened = false;
-	slot->init = false;
-
-	slot->DataLast = false;
-	slot->DataRCV = false;
-	slot->SidBlackListed = false;
-	slot->bsids.clear();
-
-	slot->counter = 0;
-	slot->pollConnection = false;
-	sprintf(slot->name, "unknown module %d", slot->slot);
+	clearSlot(slot);
 	slot->status = eStatusNone;
-	slot->cam_caids.clear();
-
-	slot->newPids = false;
-	slot->newCapmt = false;
-	slot->multi = false;
-	for (int j = 0; j < CI_MAX_MULTI; j++)
-	{
-		slot->SID[j] = 0;
-		slot->recordUse[j] = false;
-		slot->liveUse[j] = false;
-	}
-	slot->TP = 0;
-	slot->ci_use_count = 0;
-	slot->pmtlen = 0;
-	slot->source = TUNER_A;
-	slot->camask = 0;
-	memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
-
-	/* delete ci info file */
-	del_ci_info(slot->slot);
 	/* Send a message to Neutrino cam_menu handler */
 	CA_MESSAGE *pMsg = (CA_MESSAGE *) malloc(sizeof(CA_MESSAGE));
 	memset(pMsg, 0, sizeof(CA_MESSAGE));
@@ -1579,13 +1545,6 @@ void cCA::ci_removed(eDVBCISlot *slot)
 	pMsg->SlotType = CA_SLOT_TYPE_CI;
 	pMsg->Slot = slot->slot;
 	SendMessage(pMsg);
-
-	while (slot->sendqueue.size())
-	{
-		free(slot->sendqueue.front().data);
-		slot->sendqueue.pop_front();
-	}
-	slot->camIsReady = false;
 	usleep(100000);
 }
 

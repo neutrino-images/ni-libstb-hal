@@ -285,6 +285,8 @@ class cCA
 		void ci_inserted(eDVBCISlot *slot);
 		/// ci module is removed
 		void ci_removed(eDVBCISlot *slot);
+		/// forget the module of a slot
+		void clearSlot(eDVBCISlot *slot);
 		/// decode the tpdu tag
 		void process_tpdu(eDVBCISlot *slot, unsigned char tpdu_tag, __u8 *data, int asn_data_length, int con_id);
 		/// set flag of running ci record to false
